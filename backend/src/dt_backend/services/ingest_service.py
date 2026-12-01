@@ -1,0 +1,396 @@
+"""Ingestion service: 2nd-layer masking, idempotency, caching, concept normalization, and queue."""
+
+import hashlib
+import uuid
+from datetime import UTC, datetime
+from typing import Literal
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from dt_backend.models import Concept, IngestedItem, User, UserConceptMastery
+from dt_backend.services.concept_extractor import (
+    ConceptExtractorService,
+    NormalizedConcept,
+    RankedConceptSelection,
+    compute_priority_and_queue_decision,
+)
+from dt_backend.services.embedding_client import EmbeddingClient
+from dt_backend.services.llm_client import LLMClient
+from dt_shared.diff_parser import parse_unified_diff
+from dt_shared.sanitizer import (
+    is_excluded_path,
+    mask_secrets_in_text,
+    sanitize_code_text,
+    sanitize_diff,
+)
+from dt_shared.schemas import (
+    CodeIngestRequest,
+    CommitIngestRequest,
+    ExtractedConceptBrief,
+    FileContextSnippet,
+    IngestResponse,
+    MaskingReport,
+)
+
+
+class IngestValidationError(ValueError):
+    """Raised when an ingest request contains no analyzable code after masking/filtering."""
+
+
+def _compute_analysis_cache_key(sanitized_text: str, user_note: str | None) -> str:
+    payload = f"{sanitized_text}\n--note--\n{(user_note or '').strip()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _sanitize_file_contexts(
+    contexts: list[FileContextSnippet],
+) -> tuple[list[FileContextSnippet], int]:
+    cleaned: list[FileContextSnippet] = []
+    extra_masked = 0
+    for ctx in contexts:
+        if is_excluded_path(ctx.file_path):
+            continue
+        masked_content, count = mask_secrets_in_text(ctx.content)
+        extra_masked += count
+        cleaned.append(ctx.model_copy(update={"content": masked_content}))
+    return cleaned, extra_masked
+
+
+def _serialize_selected_concepts(
+    selections: list[RankedConceptSelection],
+) -> list[dict]:
+    return [
+        {
+            "concept_id": str(sel.concept.concept_id),
+            "slug": sel.concept.slug,
+            "name": sel.concept.name,
+            "domain": sel.concept.domain,
+            "mastery_status": sel.mastery_status,
+            "regression_detected": sel.regression_detected,
+            "regression_risk": sel.concept.regression_risk,
+            "risk_reason": sel.concept.risk_reason,
+            "code_evidence": sel.concept.code_evidence,
+            "concept_score": sel.concept_score,
+        }
+        for sel in selections
+    ]
+
+
+def _to_ingest_response(item: IngestedItem, *, already_ingested: bool) -> IngestResponse:
+    briefs = [
+        ExtractedConceptBrief(
+            concept_id=uuid.UUID(entry["concept_id"]),
+            slug=entry["slug"],
+            name=entry["name"],
+            domain=entry["domain"],
+            mastery_status=entry.get("mastery_status", "unknown"),
+            regression_detected=bool(entry.get("regression_detected", False)),
+        )
+        for entry in (item.extracted_concepts or [])
+    ]
+    report = MaskingReport.model_validate(item.masking_report or {})
+    return IngestResponse(
+        ingested_item_id=item.id,
+        already_ingested=already_ingested,
+        queue_status=item.queue_status,  # type: ignore[arg-type]
+        priority_score=item.priority_score,
+        skip_reason=item.skip_reason,
+        extracted_concepts=briefs,
+        masking_report=report,
+    )
+
+
+class IngestService:
+    def __init__(self, extractor: ConceptExtractorService | None = None) -> None:
+        self._extractor = extractor or ConceptExtractorService()
+
+    async def ingest_commit(
+        self,
+        db: AsyncSession,
+        llm: LLMClient,
+        embedder: EmbeddingClient,
+        user: User,
+        req: CommitIngestRequest,
+        *,
+        source_type: Literal["cli_commit", "webhook", "web_input"] = "cli_commit",
+    ) -> IngestResponse:
+        return await self._ingest(
+            db=db,
+            llm=llm,
+            embedder=embedder,
+            user=user,
+            source_type=source_type,
+            raw_text=req.diff_text,
+            is_raw_code_only=False,
+            target_file_path=None,
+            repo_name=req.repo_name,
+            commit_sha=req.commit_sha,
+            commit_message=req.commit_message,
+            user_note=req.user_note,
+            file_contexts=req.file_contexts,
+        )
+
+    async def ingest_code(
+        self,
+        db: AsyncSession,
+        llm: LLMClient,
+        embedder: EmbeddingClient,
+        user: User,
+        req: CodeIngestRequest,
+    ) -> IngestResponse:
+        is_unified_diff = "diff --git " in req.diff_or_code_text
+        target_path = None
+        if req.target_spec:
+            target_path = req.target_spec.split(":", 1)[0].strip()
+        return await self._ingest(
+            db=db,
+            llm=llm,
+            embedder=embedder,
+            user=user,
+            source_type="cli_code",
+            raw_text=req.diff_or_code_text,
+            is_raw_code_only=not is_unified_diff,
+            target_file_path=target_path,
+            repo_name=req.repo_name,
+            commit_sha=None,
+            commit_message=None,
+            user_note=req.user_note,
+            file_contexts=req.file_contexts,
+        )
+
+    async def _ingest(
+        self,
+        *,
+        db: AsyncSession,
+        llm: LLMClient,
+        embedder: EmbeddingClient,
+        user: User,
+        source_type: Literal["cli_commit", "cli_code", "webhook", "web_input"],
+        raw_text: str,
+        is_raw_code_only: bool,
+        target_file_path: str | None,
+        repo_name: str | None,
+        commit_sha: str | None,
+        commit_message: str | None,
+        user_note: str | None,
+        file_contexts: list[FileContextSnippet],
+    ) -> IngestResponse:
+        # 1. Commit-SHA idempotency shortcut (0 LLM calls if already ingested)
+        if commit_sha:
+            existing = await self._find_by_commit(db, user.id, repo_name, commit_sha)
+            if existing is not None:
+                return _to_ingest_response(existing, already_ingested=True)
+
+        # 2. Mandatory 2nd-layer backend sanitization
+        if is_raw_code_only:
+            sanitized_text, masking_report = sanitize_code_text(
+                raw_text,
+                file_path=target_file_path,
+            )
+        else:
+            sanitized_text, masking_report = sanitize_diff(raw_text)
+
+        sanitized_contexts, extra_ctx_masked = _sanitize_file_contexts(file_contexts)
+        if extra_ctx_masked > 0:
+            total_masked = masking_report.masked_secret_count + extra_ctx_masked
+            masking_report = masking_report.model_copy(
+                update={"masked_secret_count": total_masked}
+            )
+
+        if not sanitized_text.strip():
+            if source_type == "webhook":
+                skipped_item = IngestedItem(
+                    user_id=user.id,
+                    source_type=source_type,
+                    repo_name=repo_name,
+                    commit_sha=commit_sha,
+                    commit_message=commit_message,
+                    user_note=user_note,
+                    sanitized_diff="",
+                    file_contexts=[],
+                    masking_report=masking_report.model_dump(),
+                    extracted_concepts=[],
+                    queue_status="skipped",
+                    priority_score=0,
+                    skip_reason="empty_or_excluded_only",
+                )
+                return await self._persist_with_idempotency(db, skipped_item)
+            raise IngestValidationError(
+                "제외 파일(.env·키·락파일) 또는 빈 변경분만 포함되어 분석할 코드가 없습니다."
+            )
+
+        # 3. Parse diff metadata and apply Stage 1 webhook noise gate BEFORE calling LLM
+        diff_summary = parse_unified_diff(sanitized_text)
+        now = datetime.now(UTC)
+        if source_type == "webhook":
+            stage1 = compute_priority_and_queue_decision(
+                source_type="webhook",
+                user_note=user_note,
+                diff_summary=diff_summary,
+                normalized_concepts=[],
+                mastery_by_concept_id={},
+                now=now,
+            )
+            if stage1.skip_reason in ("too_few_changed_lines", "docs_or_config_only"):
+                skipped_item = IngestedItem(
+                    user_id=user.id,
+                    source_type=source_type,
+                    repo_name=repo_name,
+                    commit_sha=commit_sha,
+                    commit_message=commit_message,
+                    user_note=user_note,
+                    sanitized_diff=sanitized_text,
+                    file_contexts=[c.model_dump() for c in sanitized_contexts],
+                    masking_report=masking_report.model_dump(),
+                    extracted_concepts=[],
+                    queue_status="skipped",
+                    priority_score=0,
+                    skip_reason=stage1.skip_reason,
+                )
+                return await self._persist_with_idempotency(db, skipped_item)
+
+        # 4. Analysis cache lookup or LLM extraction + pgvector normalization
+        cache_key = _compute_analysis_cache_key(sanitized_text, user_note)
+        normalized = await self._load_cached_concepts(db, cache_key)
+        if normalized is None:
+            candidates = await self._extractor.extract_candidates(
+                llm,
+                diff_text=sanitized_text,
+                file_contexts=sanitized_contexts,
+                user_note=user_note,
+                commit_message=commit_message,
+            )
+            normalized = await self._extractor.normalize_candidates(
+                db, llm, embedder, candidates
+            )
+
+        # 5. Match against user's mastery DB and apply PRD 4.1/4.2 priority & regression rules
+        concept_ids = [c.concept_id for c in normalized]
+        mastery_map: dict[uuid.UUID, UserConceptMastery] = {}
+        if concept_ids:
+            rows = (
+                await db.scalars(
+                    select(UserConceptMastery).where(
+                        UserConceptMastery.user_id == user.id,
+                        UserConceptMastery.concept_id.in_(concept_ids),
+                    )
+                )
+            ).all()
+            mastery_map = {m.concept_id: m for m in rows}
+
+        decision = compute_priority_and_queue_decision(
+            source_type=source_type,
+            user_note=user_note,
+            diff_summary=diff_summary,
+            normalized_concepts=normalized,
+            mastery_by_concept_id=mastery_map,
+            now=now,
+        )
+
+        # Apply PRD 4.2 regression demotion: pass + detected anti-pattern -> partial + flagged
+        for sel in decision.selected_concepts:
+            if sel.regression_detected:
+                m_row = mastery_map.get(sel.concept.concept_id)
+                if m_row is not None:
+                    m_row.status = "partial"
+                    m_row.pass_streak = 0
+                    m_row.regression_flagged = True
+                    m_row.next_review_at = now
+                    if sel.concept.risk_reason:
+                        m_row.last_note = f"[재발 감지] {sel.concept.risk_reason}"
+
+        item = IngestedItem(
+            user_id=user.id,
+            source_type=source_type,
+            repo_name=repo_name,
+            commit_sha=commit_sha,
+            commit_message=commit_message,
+            user_note=user_note,
+            sanitized_diff=sanitized_text,
+            file_contexts=[c.model_dump() for c in sanitized_contexts],
+            masking_report=masking_report.model_dump(),
+            extracted_concepts=_serialize_selected_concepts(decision.selected_concepts),
+            queue_status=decision.queue_status,
+            priority_score=decision.priority_score,
+            skip_reason=decision.skip_reason,
+            analysis_cache_key=cache_key,
+        )
+        return await self._persist_with_idempotency(db, item)
+
+    async def _find_by_commit(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        repo_name: str | None,
+        commit_sha: str,
+    ) -> IngestedItem | None:
+        stmt = select(IngestedItem).where(
+            IngestedItem.user_id == user_id,
+            IngestedItem.commit_sha == commit_sha,
+        )
+        if repo_name is None:
+            stmt = stmt.where(IngestedItem.repo_name.is_(None))
+        else:
+            stmt = stmt.where(IngestedItem.repo_name == repo_name)
+        return await db.scalar(stmt)
+
+    async def _load_cached_concepts(
+        self,
+        db: AsyncSession,
+        cache_key: str,
+    ) -> list[NormalizedConcept] | None:
+        cached_item = await db.scalar(
+            select(IngestedItem)
+            .where(IngestedItem.analysis_cache_key == cache_key)
+            .order_by(IngestedItem.created_at.desc())
+            .limit(1)
+        )
+        if cached_item is None or not cached_item.extracted_concepts:
+            return None
+
+        concept_ids = [uuid.UUID(e["concept_id"]) for e in cached_item.extracted_concepts]
+        concepts_by_id = {
+            c.id: c
+            for c in (await db.scalars(select(Concept).where(Concept.id.in_(concept_ids)))).all()
+        }
+        reconstructed: list[NormalizedConcept] = []
+        for entry in cached_item.extracted_concepts:
+            cid = uuid.UUID(entry["concept_id"])
+            c_row = concepts_by_id.get(cid)
+            if c_row is None:
+                continue
+            reconstructed.append(
+                NormalizedConcept(
+                    concept_id=c_row.id,
+                    slug=c_row.slug,
+                    domain=c_row.domain,
+                    name=c_row.name,
+                    code_evidence=str(entry.get("code_evidence") or ""),
+                    regression_risk=bool(entry.get("regression_risk", False)),
+                    risk_reason=entry.get("risk_reason"),
+                    created_new=False,
+                )
+            )
+        return reconstructed or None
+
+    async def _persist_with_idempotency(
+        self,
+        db: AsyncSession,
+        item: IngestedItem,
+    ) -> IngestResponse:
+        db.add(item)
+        try:
+            await db.commit()
+            await db.refresh(item)
+            return _to_ingest_response(item, already_ingested=False)
+        except IntegrityError:
+            await db.rollback()
+            if item.commit_sha:
+                existing = await self._find_by_commit(
+                    db, item.user_id, item.repo_name, item.commit_sha
+                )
+                if existing is not None:
+                    return _to_ingest_response(existing, already_ingested=True)
+            raise
