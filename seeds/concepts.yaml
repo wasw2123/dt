@@ -94,7 +94,7 @@ concepts:
   - slug: db-partial-unique-index-idempotency
     domain: db-sql
     name: PostgreSQL 부분 유니크 인덱스(WHERE 조건)와 DB 레벨 멱등성 보장
-    summary: 조건부 UNIQUE 인덱스는 특정 조건(예: commit_sha IS NOT NULL)을 만족하는 행들에만 유일성을 강제해 경합 상황에서도 중복 삽입을 원천 차단한다.
+    summary: "조건부 UNIQUE 인덱스는 특정 조건(예: commit_sha IS NOT NULL)을 만족하는 행들에만 유일성을 강제해 경합 상황에서도 중복 삽입을 원천 차단한다."
     prerequisites: [db-btree-index-structure, db-acid-properties]
 
   - slug: db-orm-n-plus-one
