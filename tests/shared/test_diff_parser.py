@@ -158,3 +158,53 @@ def test_extract_file_contexts_handles_pure_deletion_hunks_and_non_python_window
     assert snippets[1].language == "sql"
     assert snippets[1].symbol_name is None
     assert "CREATE INDEX idx_orders_user_created" in snippets[1].content
+
+
+def test_extract_file_contexts_falls_back_to_window_on_invalid_python_syntax_and_nested_funcs() -> (
+    None
+):
+    broken_py = "def incomplete_func(\n    x = 1\n    y = 2\n"
+    broken_diff = (
+        "diff --git a/app/broken.py b/app/broken.py\n"
+        "--- a/app/broken.py\n"
+        "+++ b/app/broken.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def incomplete_func(\n"
+        "     x = 1\n"
+        "+    y = 2\n"
+    )
+    broken_snippets = extract_file_contexts(
+        parse_unified_diff(broken_diff),
+        {"app/broken.py": broken_py},
+        context_window=2,
+    )
+    assert len(broken_snippets) == 1
+    assert broken_snippets[0].symbol_name is None
+    assert "y = 2" in broken_snippets[0].content
+
+    nested_py = "\n".join(
+        [
+            "def outer():",
+            "    x = 1",
+            "    def inner():",
+            "        return x + 1",
+            "    return inner()",
+        ]
+    )
+    nested_diff = (
+        "diff --git a/app/nested.py b/app/nested.py\n"
+        "--- a/app/nested.py\n"
+        "+++ b/app/nested.py\n"
+        "@@ -3,2 +3,2 @@ def outer():\n"
+        "     def inner():\n"
+        "-        return x\n"
+        "+        return x + 1\n"
+    )
+    nested_snippets = extract_file_contexts(
+        parse_unified_diff(nested_diff),
+        {"app/nested.py": nested_py},
+    )
+    assert len(nested_snippets) == 1
+    assert nested_snippets[0].symbol_name == "outer.inner"
+    assert nested_snippets[0].start_line == 3
+    assert nested_snippets[0].end_line == 4
