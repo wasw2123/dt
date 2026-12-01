@@ -1,0 +1,160 @@
+"""Unit tests for dt_shared.diff_parser (Unified Diff parsing, truncated hunks, Python AST)."""
+
+from dt_shared.diff_parser import extract_file_contexts, parse_unified_diff
+from dt_shared.sanitizer import SanitizePolicy, sanitize_diff
+
+
+def test_parse_unified_diff_extracts_line_numbers_counts_and_docs_flag() -> None:
+    code_diff = (
+        "diff --git a/app/service.py b/app/service.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/app/service.py\n"
+        "+++ b/app/service.py\n"
+        "@@ -4,3 +4,5 @@ class CouponService:\n"
+        "     async def claim(self, coupon_id: int) -> bool:\n"
+        "-        row = await self.repo.get(coupon_id)\n"
+        "+        row = await self.repo.get_for_update(coupon_id)\n"
+        "+        if row.remaining <= 0:\n"
+        "+            return False\n"
+        "         return True\n"
+    )
+    summary = parse_unified_diff(code_diff)
+
+    assert len(summary.files) == 1
+    f = summary.files[0]
+    assert f.file_path == "app/service.py"
+    assert f.change_type == "modified"
+    assert f.added_line_count == 3
+    assert f.removed_line_count == 1
+    assert f.added_line_numbers == [5, 6, 7]
+    assert summary.substantive_changed_lines == 4
+    assert summary.is_docs_or_config_only is False
+
+    docs_diff = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1,2 @@\n"
+        " # Title\n"
+        "+More docs\n"
+    )
+    docs_summary = parse_unified_diff(docs_diff)
+    assert docs_summary.is_docs_or_config_only is True
+
+
+def test_parse_unified_diff_tolerates_line_truncated_hunk_from_sanitizer() -> None:
+    body = "\n".join([f"+    x_{i} = {i}" for i in range(30)])
+    raw_diff = (
+        "diff --git a/src/heavy.py b/src/heavy.py\n"
+        "--- a/src/heavy.py\n"
+        "+++ b/src/heavy.py\n"
+        "@@ -1,1 +1,31 @@\n"
+        " def heavy():\n"
+        f"{body}\n"
+    )
+    truncated_diff, report = sanitize_diff(
+        raw_diff,
+        policy=SanitizePolicy(max_files=5, max_lines=12),
+    )
+    assert report.truncated_lines is True
+
+    summary = parse_unified_diff(truncated_diff)
+    assert len(summary.files) == 1
+    assert summary.files[0].file_path == "src/heavy.py"
+    assert summary.files[0].added_line_count > 0
+
+
+def test_extract_file_contexts_uses_python_ast_for_methods_classes_and_masks_neighbor_secrets() -> (
+    None
+):
+    py_source = "\n".join(
+        [
+            "import asyncio",
+            "",
+            "class PaymentService:",
+            '    INTERNAL_SECRET = "sk-cody-live-neighborsecret12345678"',
+            "",
+            "    @staticmethod",
+            "    async def charge(user_id: int, amount: int) -> bool:",
+            '        api_password = "unchanged-neighbor-secret"',
+            "        await asyncio.sleep(0.01)",
+            "        return amount > 0",
+            "",
+            "class OrderModel:",
+            "    __tablename__ = 'orders'",
+            "    status = 'pending'",
+        ]
+    )
+    diff_text = (
+        "diff --git a/app/payment.py b/app/payment.py\n"
+        "--- a/app/payment.py\n"
+        "+++ b/app/payment.py\n"
+        "@@ -8,2 +8,3 @@ class PaymentService:\n"
+        '         api_password = "unchanged-neighbor-secret"\n'
+        "+        await asyncio.sleep(0.01)\n"
+        "         return amount > 0\n"
+        "@@ -12,2 +13,3 @@ class OrderModel:\n"
+        "     __tablename__ = 'orders'\n"
+        "+    status = 'pending'\n"
+    )
+
+    parsed = parse_unified_diff(diff_text)
+    snippets = extract_file_contexts(parsed, {"app/payment.py": py_source})
+
+    assert len(snippets) == 2
+
+    method_snip = snippets[0]
+    assert method_snip.symbol_name == "PaymentService.charge"
+    # Includes @staticmethod decorator at line 6 through return at line 10
+    assert method_snip.start_line == 6
+    assert method_snip.end_line == 10
+    assert "@staticmethod" in method_snip.content
+    assert "unchanged-neighbor-secret" not in method_snip.content
+    assert "[REDACTED]" in method_snip.content
+
+    class_snip = snippets[1]
+    assert class_snip.symbol_name == "OrderModel"
+    assert class_snip.start_line == 12
+    assert class_snip.end_line == 14
+
+
+def test_extract_file_contexts_handles_pure_deletion_hunks_and_non_python_windows() -> None:
+    py_source = "\n".join(
+        [
+            "def delete_item(item_id: int) -> None:",
+            "    execute_delete(item_id)",
+        ]
+    )
+    # Pure removal of a lock line inside delete_item (0 added lines, 1 removed line)
+    deletion_diff = (
+        "diff --git a/app/repo.py b/app/repo.py\n"
+        "--- a/app/repo.py\n"
+        "+++ b/app/repo.py\n"
+        "@@ -1,3 +1,2 @@\n"
+        " def delete_item(item_id: int) -> None:\n"
+        "-    acquire_lock(item_id)\n"
+        "     execute_delete(item_id)\n"
+        "diff --git a/db/idx.sql b/db/idx.sql\n"
+        "--- a/db/idx.sql\n"
+        "+++ b/db/idx.sql\n"
+        "@@ -1,1 +1,2 @@\n"
+        " CREATE TABLE orders (id INT, user_id INT, created_at TIMESTAMPTZ);\n"
+        "+CREATE INDEX idx_orders_user_created ON orders (user_id, created_at DESC);\n"
+    )
+    sql_source = (
+        "CREATE TABLE orders (id INT, user_id INT, created_at TIMESTAMPTZ);\n"
+        "CREATE INDEX idx_orders_user_created ON orders (user_id, created_at DESC);\n"
+    )
+
+    parsed = parse_unified_diff(deletion_diff)
+    snippets = extract_file_contexts(
+        parsed,
+        {"app/repo.py": py_source, "db/idx.sql": sql_source},
+        context_window=5,
+    )
+
+    assert len(snippets) == 2
+    assert snippets[0].symbol_name == "delete_item"
+    assert snippets[1].language == "sql"
+    assert snippets[1].symbol_name is None
+    assert "CREATE INDEX idx_orders_user_created" in snippets[1].content
