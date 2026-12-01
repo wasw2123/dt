@@ -1,0 +1,37 @@
+"""Application configuration loaded from environment variables."""
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str = (
+        "postgresql+asyncpg://deep_teaching:deep_teaching_dev@localhost:5433/deep_teaching"
+    )
+    test_database_url: str = (
+        "postgresql+asyncpg://deep_teaching:deep_teaching_dev@localhost:5433/deep_teaching_test"
+    )
+    redis_url: str = "redis://localhost:6380/0"
+
+    ai_api_base_url: str = "https://copa.codyssey.kr/v1"
+    ai_api_key: str = ""
+    ai_light_model: str = "gpt-5.4-mini"
+    ai_strong_model: str = "gpt-5.5"
+    ai_timeout_seconds: float = 45.0
+
+    embedding_backend: str = "ollama"
+    embedding_base_url: str = "http://localhost:11434"
+    embedding_model: str = "bge-m3"
+    embedding_dimension: int = 1024
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
