@@ -364,10 +364,55 @@ class StudySessionService:
         next_turn_index = int(max_idx) + 1
         prev_completed_count = session.current_concept_index
 
-        result = await graph.ainvoke(
-            Command(resume={"action": action, "answer": answer_text}),
-            config={"configurable": {"thread_id": session.langgraph_thread_id}},
-        )
+        thread_config = {"configurable": {"thread_id": session.langgraph_thread_id}}
+        snapshot = await graph.aget_state(thread_config)
+
+        if snapshot.interrupts:
+            result = await graph.ainvoke(
+                Command(resume={"action": action, "answer": answer_text}),
+                config=thread_config,
+            )
+        else:
+            # Recover cleanly if a previous attempt failed mid-turn (e.g. LLM 502 in grade_answer)
+            interrupted_snap = None
+            async for hist in graph.aget_state_history(thread_config):
+                if hist.interrupts:
+                    interrupted_snap = hist
+                    break
+            if interrupted_snap is None:
+                raise SessionConflictError("복구 가능한 중단 체크포인트를 찾을 수 없습니다.")
+
+            restored: dict[str, object] = dict(interrupted_snap.values)
+            concepts = interrupted_snap.values["target_concepts"]
+            concept = concepts[interrupted_snap.values["concept_idx"]]
+            if action == "reveal":
+                restored.update(
+                    {
+                        "reveal_requested": True,
+                        "last_user_answer": None,
+                        "pending_turns": [],
+                    }
+                )
+            else:
+                cleaned_ans = (answer_text or "").strip()
+                user_event: TurnEventDict = {
+                    "concept_id": concept["concept_id"],
+                    "turn_type": "user_answer",
+                    "drilldown_level": interrupted_snap.values["drilldown_level"],
+                    "content": cleaned_ans,
+                    "rubric_result": None,
+                    "citations": [],
+                    "token_usage": None,
+                }
+                restored.update(
+                    {
+                        "reveal_requested": False,
+                        "last_user_answer": cleaned_ans,
+                        "pending_turns": [user_event],
+                    }
+                )
+            await graph.aupdate_state(thread_config, restored, as_node="wait_user_input")
+            result = await graph.ainvoke(None, config=thread_config)
 
         new_turns = await self._persist_pending_turns(
             db,
