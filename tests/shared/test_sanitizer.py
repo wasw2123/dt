@@ -170,3 +170,27 @@ def test_sanitize_code_text_blocks_excluded_file_and_masks_inline_secrets() -> N
     assert "my_redis_pass" not in code_text
     assert "redis://default:[REDACTED]@localhost:6379/0" in code_text
     assert code_report.masked_secret_count == 1
+
+
+def test_dual_layer_sanitize_diff_is_strictly_idempotent_on_second_pass() -> None:
+    """CLI sanitizes locally, then backend sanitizes again: pass 2 must change nothing."""
+    raw_diff = (
+        "diff --git a/src/auth.py b/src/auth.py\n"
+        "--- a/src/auth.py\n"
+        "+++ b/src/auth.py\n"
+        "@@ -1,1 +1,5 @@\n"
+        '+db_secret_url = "postgresql://admin:Sup3rS3cret!@db.local:5432/app"\n'
+        '+bearer_token_header = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"\n'
+        '+api_key_note = "owner yimiro@example.com / sk-cody-live-1234567890abcdefghij"\n'
+        '+plain_secret = "raw-secret-string"\n'
+    )
+
+    first_text, first_report = sanitize_diff(raw_diff)
+    assert first_report.masked_secret_count >= 5
+    # URL structure must be preserved even when assigned to a `*_secret_*` variable name
+    assert "postgresql://admin:[REDACTED]@db.local:5432/app" in first_text
+    assert "Bearer [REDACTED_TOKEN]" in first_text
+
+    second_text, second_report = sanitize_diff(first_text)
+    assert second_text == first_text
+    assert second_report.masked_secret_count == 0

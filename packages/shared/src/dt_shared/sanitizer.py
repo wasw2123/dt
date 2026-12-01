@@ -93,11 +93,11 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{10,}"),
         r"\1[REDACTED_TOKEN]",
     ),
-    # 6. Quoted secret assignments in code or config
+    # 6. Quoted secret assignments in code or config (skip values already containing [REDACTED)
     (
         re.compile(
             r"""(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key)"""
-            r"""[A-Za-z0-9_]*)\s*([:=])\s*(["'])(?!\[REDACTED)([^"'\n]{4,})\3"""
+            r"""[A-Za-z0-9_]*)\s*([:=])\s*(["'])(?![^"'\n]*\[REDACTED)([^"'\n]{4,})\3"""
         ),
         r"\1\2\3[REDACTED]\3",
     ),
@@ -105,7 +105,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
             r"(?m)^([+-]?\s*[A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)"
-            r"[A-Z0-9_]*\s*=\s*)(?!\[REDACTED|\"|'|None\b|null\b|false\b|true\b|\$)"
+            r"[A-Z0-9_]*\s*=\s*)(?![^\n]*\[REDACTED|\"|'|None\b|null\b|false\b|true\b|\$)"
             r"([^\s#'\"\n]{4,})"
         ),
         r"\1[REDACTED]",
