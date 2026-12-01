@@ -19,6 +19,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from dt_backend.core.database import Base
 
+JSONObject = dict[str, object]
+
 
 class IngestedItem(Base):
     __tablename__ = "ingested_items"
@@ -58,13 +60,13 @@ class IngestedItem(Base):
     commit_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     user_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     sanitized_diff: Mapped[str] = mapped_column(Text, nullable=False)
-    file_contexts: Mapped[list[dict]] = mapped_column(
+    file_contexts: Mapped[list[JSONObject]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
-    masking_report: Mapped[dict] = mapped_column(
+    masking_report: Mapped[JSONObject] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
-    extracted_concepts: Mapped[list[dict]] = mapped_column(
+    extracted_concepts: Mapped[list[JSONObject]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     queue_status: Mapped[str] = mapped_column(
@@ -146,11 +148,11 @@ class StudyTurn(Base):
         Integer, nullable=False, default=0, server_default=text("0")
     )
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    rubric_result: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    citations: Mapped[list[dict]] = mapped_column(
+    rubric_result: Mapped[JSONObject | None] = mapped_column(JSONB, nullable=True)
+    citations: Mapped[list[JSONObject]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
-    token_usage: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    token_usage: Mapped[JSONObject | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

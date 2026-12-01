@@ -11,8 +11,9 @@ from sqlalchemy import func, select, text
 
 from dt_backend.core.config import Settings
 from dt_backend.core.database import build_engine, build_session_factory
+from dt_backend.core.security import generate_api_token
 from dt_backend.main import create_app
-from dt_backend.models import Concept, IngestedItem, UserConceptMastery
+from dt_backend.models import ApiToken, Concept, IngestedItem, User, UserConceptMastery
 from dt_backend.seeds.loader import load_all_seeds
 from dt_backend.services.embedding_client import OllamaEmbeddingClient
 from dt_backend.services.llm_client import MockLLMClient
@@ -190,8 +191,10 @@ async def test_ingest_dual_masking_normalization_idempotency_regression_and_queu
                 assert b1["priority_score"] == 100
                 assert b1["masking_report"]["masked_secret_count"] == 1
 
-                # Verify LLM prompt NEVER saw the raw DB password
-                assert all("LeakPass99!" not in call["user_prompt"] for call in mock_llm.calls)
+                # Verify LLM prompt NEVER saw raw DB password and uses untrusted_data fence
+                assert all("LeakPass99!" not in call.user_prompt for call in mock_llm.calls)
+                assert any("<untrusted_data_" in call.user_prompt for call in mock_llm.calls)
+                assert any("Prompt Injection" in call.system_prompt for call in mock_llm.calls)
 
                 # Verify pgvector normalization: existing seed matched + 1 brand-new concept added
                 slugs_1 = {c["slug"] for c in b1["extracted_concepts"]}
@@ -258,6 +261,46 @@ async def test_ingest_dual_masking_normalization_idempotency_regression_and_queu
                 assert q_body["pending_count"] == 3
                 scores = [item["priority_score"] for item in q_body["items"]]
                 assert scores == [100, 85, 85]
+
+                # 6b) Cross-tenant isolation: User B must NOT see User A's queue OR share cache
+                other_raw, other_prefix, other_hash = generate_api_token()
+                async with session_factory() as db_other:
+                    other_user = User(email="other@example.com", auth_provider="local")
+                    db_other.add(other_user)
+                    await db_other.flush()
+                    db_other.add(
+                        ApiToken(
+                            user_id=other_user.id,
+                            name="other-cli",
+                            token_prefix=other_prefix,
+                            token_hash=other_hash,
+                        )
+                    )
+                    await db_other.commit()
+
+                other_headers = {"Authorization": f"Bearer {other_raw}"}
+                other_queue = await client.get("/api/v1/queue", headers=other_headers)
+                assert other_queue.status_code == 200
+                assert other_queue.json()["pending_count"] == 0
+                assert other_queue.json()["items"] == []
+
+                calls_before_other = len(mock_llm.calls)
+                other_ingest = await client.post(
+                    "/api/v1/ingest/code",
+                    headers=other_headers,
+                    json={
+                        "target_spec": "app/api.py:1-5",
+                        "diff_or_code_text": (
+                            "import time\n"
+                            "async def slow_endpoint():\n"
+                            "    time.sleep(3)\n"
+                            "    return {'ok': True}\n"
+                        ),
+                    },
+                )
+                assert other_ingest.status_code == 200
+                # Must NOT reuse User A's cached analysis across tenant boundary
+                assert len(mock_llm.calls) > calls_before_other
 
         # 7) Verify DB side effects directly (no plain secrets, +1 concept, regression demoted)
         async with session_factory() as db:

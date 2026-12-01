@@ -26,7 +26,10 @@ async def _resolve_api_token(raw_token: str, db: AsyncSession) -> User | None:
     api_token = await db.scalar(stmt)
     if api_token is None:
         return None
-    api_token.last_used_at = datetime.now(UTC)
+    now = datetime.now(UTC)
+    if api_token.user.expires_at is not None and api_token.user.expires_at <= now:
+        return None
+    api_token.last_used_at = now
     await db.commit()
     return api_token.user
 
