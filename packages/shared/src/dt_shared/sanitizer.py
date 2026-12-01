@@ -93,20 +93,20 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{10,}"),
         r"\1[REDACTED_TOKEN]",
     ),
-    # 6. Quoted secret assignments in code or config (skip values already containing [REDACTED)
+    # 6. Quoted secret assignments (bounded identifier length to prevent ReDoS)
     (
         re.compile(
-            r"""(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key)"""
-            r"""[A-Za-z0-9_]*)\s*([:=])\s*(["'])(?![^"'\n]*\[REDACTED)([^"'\n]{4,})\3"""
+            r"""(?i)\b([A-Za-z0-9_]{0,40}(?:api[_-]?key|secret|token|password|passwd|private[_-]?key)"""
+            r"""[A-Za-z0-9_]{0,40})\s*([:=])\s*(["'])(?![^"'\n]*\[REDACTED)([^"'\n]{4,512})\3"""
         ),
         r"\1\2\3[REDACTED]\3",
     ),
-    # 7. Unquoted uppercase ENV-style secret assignments
+    # 7. Unquoted uppercase ENV-style secret assignments (bounded to prevent ReDoS)
     (
         re.compile(
-            r"(?m)^([+-]?\s*[A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)"
-            r"[A-Z0-9_]*\s*=\s*)(?![^\n]*\[REDACTED|\"|'|None\b|null\b|false\b|true\b|\$)"
-            r"([^\s#'\"\n]{4,})"
+            r"(?m)^([+-]?\s*[A-Z][A-Z0-9_]{0,40}(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)"
+            r"[A-Z0-9_]{0,40}\s*=\s*)(?![^\n]*\[REDACTED|\"|'|None\b|null\b|false\b|true\b|\$)"
+            r"([^\s#'\"\n]{4,512})"
         ),
         r"\1[REDACTED]",
     ),
@@ -138,7 +138,7 @@ class _DiffFileBlock:
 
 
 def _normalize_rel_path(raw_path: str) -> str:
-    cleaned = raw_path.strip().strip('"')
+    cleaned = raw_path.strip().strip('"').replace("\\", "/")
     if cleaned.startswith(("a/", "b/")):
         cleaned = cleaned[2:]
     while cleaned.startswith("./"):
@@ -147,19 +147,24 @@ def _normalize_rel_path(raw_path: str) -> str:
 
 
 def is_excluded_path(file_path: str) -> bool:
-    """Return True if the file must never be sent to the backend or LLM."""
+    """Return True if the path is sensitive, excluded, absolute, or attempts traversal."""
     norm = _normalize_rel_path(file_path)
     if not norm:
         return False
+    # Block null bytes, absolute host paths, and parent-directory traversal (`..`)
+    if "\x00" in norm or norm.startswith("/"):
+        return True
     p = PurePosixPath(norm)
-    name = p.name
-    lower_name = name.lower()
+    lower_parts = [part.lower() for part in p.parts]
+    if ".." in lower_parts:
+        return True
 
-    if name in EXCLUDED_EXACT_NAMES or lower_name.startswith(".env."):
+    lower_name = p.name.lower()
+    if lower_name in EXCLUDED_EXACT_NAMES or lower_name.startswith(".env."):
         return True
     if lower_name.startswith("id_rsa") or lower_name.endswith(EXCLUDED_SUFFIXES):
         return True
-    return any(part in EXCLUDED_DIR_SEGMENTS for part in p.parts[:-1])
+    return any(part in EXCLUDED_DIR_SEGMENTS for part in lower_parts[:-1])
 
 
 def is_test_path(file_path: str) -> bool:

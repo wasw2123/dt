@@ -1,9 +1,15 @@
-"""Shared Pydantic schemas between dt-cli and dt-backend."""
+"""Shared Pydantic schemas between dt-cli and dt-backend (with strict payload bounds)."""
 
 import uuid
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+MAX_DIFF_CHARS = 200_000
+MAX_CONTEXT_SNIPPETS = 20
+MAX_SNIPPET_CHARS = 30_000
+MAX_NOTE_CHARS = 1_000
+MAX_COMMIT_MSG_CHARS = 2_000
 
 
 class MaskingReport(BaseModel):
@@ -18,12 +24,12 @@ class MaskingReport(BaseModel):
 
 
 class FileContextSnippet(BaseModel):
-    file_path: str
-    language: str
-    symbol_name: str | None = None
-    start_line: int
-    end_line: int
-    content: str
+    file_path: str = Field(min_length=1, max_length=512)
+    language: str = Field(min_length=1, max_length=32)
+    symbol_name: str | None = Field(default=None, max_length=256)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    content: str = Field(max_length=MAX_SNIPPET_CHARS)
 
 
 class HunkRange(BaseModel):
@@ -50,21 +56,31 @@ class DiffParseSummary(BaseModel):
 
 
 class CommitIngestRequest(BaseModel):
-    repo_name: str | None = None
-    commit_sha: str | None = None
-    commit_message: str | None = None
-    user_note: str | None = None
-    diff_text: str
-    file_contexts: list[FileContextSnippet] = Field(default_factory=list)
+    repo_name: str | None = Field(default=None, max_length=255)
+    commit_sha: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9._-]+$",
+    )
+    commit_message: str | None = Field(default=None, max_length=MAX_COMMIT_MSG_CHARS)
+    user_note: str | None = Field(default=None, max_length=MAX_NOTE_CHARS)
+    diff_text: str = Field(max_length=MAX_DIFF_CHARS)
+    file_contexts: list[FileContextSnippet] = Field(
+        default_factory=list,
+        max_length=MAX_CONTEXT_SNIPPETS,
+    )
     client_masking_report: MaskingReport | None = None
 
 
 class CodeIngestRequest(BaseModel):
-    repo_name: str | None = None
-    target_spec: str | None = None
-    user_note: str | None = None
-    diff_or_code_text: str
-    file_contexts: list[FileContextSnippet] = Field(default_factory=list)
+    repo_name: str | None = Field(default=None, max_length=255)
+    target_spec: str | None = Field(default=None, max_length=512)
+    user_note: str | None = Field(default=None, max_length=MAX_NOTE_CHARS)
+    diff_or_code_text: str = Field(max_length=MAX_DIFF_CHARS)
+    file_contexts: list[FileContextSnippet] = Field(
+        default_factory=list,
+        max_length=MAX_CONTEXT_SNIPPETS,
+    )
     client_masking_report: MaskingReport | None = None
 
 
