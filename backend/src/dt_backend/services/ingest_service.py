@@ -60,7 +60,7 @@ def _sanitize_file_contexts(
 
 def _serialize_selected_concepts(
     selections: list[RankedConceptSelection],
-) -> list[dict]:
+) -> list[dict[str, object]]:
     return [
         {
             "concept_id": str(sel.concept.concept_id),
@@ -251,9 +251,9 @@ class IngestService:
                 )
                 return await self._persist_with_idempotency(db, skipped_item)
 
-        # 4. Analysis cache lookup or LLM extraction + pgvector normalization
+        # 4. Per-user analysis cache lookup (strictly tenant-scoped) or LLM extraction
         cache_key = _compute_analysis_cache_key(sanitized_text, user_note)
-        normalized = await self._load_cached_concepts(db, cache_key)
+        normalized = await self._load_cached_concepts(db, user.id, cache_key)
         if normalized is None:
             candidates = await self._extractor.extract_candidates(
                 llm,
@@ -339,11 +339,15 @@ class IngestService:
     async def _load_cached_concepts(
         self,
         db: AsyncSession,
+        user_id: uuid.UUID,
         cache_key: str,
     ) -> list[NormalizedConcept] | None:
         cached_item = await db.scalar(
             select(IngestedItem)
-            .where(IngestedItem.analysis_cache_key == cache_key)
+            .where(
+                IngestedItem.user_id == user_id,
+                IngestedItem.analysis_cache_key == cache_key,
+            )
             .order_by(IngestedItem.created_at.desc())
             .limit(1)
         )

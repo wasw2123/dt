@@ -2,7 +2,7 @@
 
 import os
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -51,11 +51,18 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
 
     raw_token, prefix, token_hash = generate_api_token()
     revoked_raw, revoked_prefix, revoked_hash = generate_api_token()
+    expired_raw, expired_prefix, expired_hash = generate_api_token()
 
     async with session_factory() as db:
         await db.execute(text("TRUNCATE TABLE users RESTART IDENTITY CASCADE"))
         user = User(email="owner@example.com", auth_provider="local", external_sub="sso-sub-1")
-        db.add(user)
+        expired_user = User(
+            email=None,
+            auth_provider="demo",
+            is_demo=True,
+            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        db.add_all([user, expired_user])
         await db.flush()
         db.add(
             ApiToken(
@@ -74,6 +81,14 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
                 revoked_at=datetime.now(UTC),
             )
         )
+        db.add(
+            ApiToken(
+                user_id=expired_user.id,
+                name="expired-demo",
+                token_prefix=expired_prefix,
+                token_hash=expired_hash,
+            )
+        )
         await db.commit()
 
     try:
@@ -82,6 +97,9 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
             async with AsyncClient(transport=transport, base_url="http://test") as client:
                 health_res = await client.get("/health")
                 assert health_res.status_code == 200
+                assert health_res.headers["X-Content-Type-Options"] == "nosniff"
+                assert health_res.headers["X-Frame-Options"] == "DENY"
+                assert health_res.headers["Referrer-Policy"] == "no-referrer"
                 assert health_res.json() == {
                     "status": "ok",
                     "database": "ok",
@@ -93,6 +111,11 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
                 assert (
                     await client.get(
                         "/api/v1/me", headers={"Authorization": f"Bearer {revoked_raw}"}
+                    )
+                ).status_code == 401
+                assert (
+                    await client.get(
+                        "/api/v1/me", headers={"Authorization": f"Bearer {expired_raw}"}
                     )
                 ).status_code == 401
 

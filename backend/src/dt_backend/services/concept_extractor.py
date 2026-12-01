@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fenced_user_prompt
 from dt_backend.models import Concept, UserConceptMastery
 from dt_backend.services.embedding_client import EmbeddingClient
 from dt_backend.services.llm_client import LLMClient
@@ -202,7 +203,8 @@ def compute_priority_and_queue_decision(
     )
 
 
-_EXTRACTION_SYSTEM_PROMPT = """백엔드·AI 코드에서 핵심 기술 개념과 잠재적 위험 패턴을 추출합니다.
+_EXTRACTION_SYSTEM_PROMPT = (
+    """백엔드·AI 코드에서 핵심 기술 개념과 잠재적 위험 패턴을 추출합니다.
 반드시 유효한 JSON 객체만 출력하세요. 비유를 쓰지 말고 정확한 기술 용어만 사용하세요.
 
 출력 스키마:
@@ -225,13 +227,20 @@ _EXTRACTION_SYSTEM_PROMPT = """백엔드·AI 코드에서 핵심 기술 개념�
 - async def 내부 동기 블로킹, SELECT 후 파이썬 차감 갱신 손실, SHA-256 비밀번호 저장,
   SameSite=None CSRF 취약 패턴 등 안티패턴이 보이면 regression_risk=true와 risk_reason을 적습니다.
 """
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
 
-_NORMALIZATION_SYSTEM_PROMPT = """추출된 개념 후보가 기존 표준 개념과 동일한지 판정합니다.
+_NORMALIZATION_SYSTEM_PROMPT = (
+    """추출된 개념 후보가 기존 표준 개념과 동일한지 판정합니다.
 반드시 유효한 JSON 객체만 출력하세요:
 {"matched_slug": "기존-슬러그 또는 null", "reason": "판정 이유"}
 후보 목록에 없는 슬러그를 지어내지 마세요.
 본질적으로 같은 개념이면 해당 슬러그를, 다른 개념이면 null을 반환하세요.
 """
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
 
 
 class ConceptExtractorService:
@@ -246,21 +255,24 @@ class ConceptExtractorService:
         user_note: str | None = None,
         commit_message: str | None = None,
     ) -> list[ExtractedConceptCandidate]:
-        parts: list[str] = []
+        sections: dict[str, str] = {}
         if commit_message:
-            parts.append(f"[커밋 메시지]\n{commit_message}")
+            sections["commit_message"] = commit_message
         if user_note:
-            parts.append(f"[사용자 메모(--msg)]\n{user_note}")
-        parts.append(f"[Sanitized Diff]\n{diff_text}")
+            sections["user_note"] = user_note
+        sections["sanitized_diff"] = diff_text
         if file_contexts:
             ctx_blocks = [
                 f"--- {c.file_path} ({c.symbol_name or f'L{c.start_line}-L{c.end_line}'}) ---\n"
                 f"{c.content}"
                 for c in file_contexts[:6]
             ]
-            parts.append("[변경 함수·파일 맥락]\n" + "\n\n".join(ctx_blocks))
+            sections["file_contexts"] = "\n\n".join(ctx_blocks)
 
-        user_prompt = "\n\n".join(parts)
+        user_prompt = build_fenced_user_prompt(
+            "아래 코드 변경분과 맥락에서 핵심 기술 개념과 위험 패턴을 JSON으로 추출하세요.",
+            sections,
+        )
         parsed, _ = await llm.complete_structured(
             _EXTRACTION_SYSTEM_PROMPT,
             user_prompt,
@@ -367,15 +379,16 @@ class ConceptExtractorService:
         if top_similarity < BORDERLINE_SIMILARITY_THRESHOLD:
             return None
 
-        # Borderline band [0.75, 0.85): ask light LLM to disambiguate among top-3 candidates
+        # Borderline band [0.60, 0.80): ask light LLM to disambiguate among top-3 candidates
         candidates_by_slug = {c.slug: c for c, _ in rows}
         options_text = "\n".join(
             f"- {c.slug} ({c.domain}): {c.name} — {c.summary} (유사도 {1.0 - float(d):.3f})"
             for c, d in rows
         )
-        prompt = (
-            f"[신규 추출 후보]\n이름: {cand.name}\n요약: {cand.summary}\n\n"
-            f"[기존 표준 개념 후보 3건]\n{options_text}"
+        prompt = build_fenced_user_prompt(
+            f"[기존 표준 개념 후보 3건]\n{options_text}\n\n"
+            "아래 신규 추출 후보가 위 후보 3건 중 하나와 본질적으로 같은 개념인지 판정하세요.",
+            {"candidate_name": cand.name, "candidate_summary": cand.summary},
         )
         decision, _ = await llm.complete_structured(
             _NORMALIZATION_SYSTEM_PROMPT,
