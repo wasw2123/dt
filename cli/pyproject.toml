@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dt-cli"
+version = "0.1.0"
+description = "03-deep_teaching 로컬 CLI (dt commit / dt code / dt study)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "dt-shared",
+    "typer>=0.15.0",
+    "rich>=13.9.0",
+    "httpx>=0.28.0",
+]
+
+[project.scripts]
+dt = "dt_cli.main:app"
+dt-commit = "dt_cli.main:commit_entrypoint"
+dt-code = "dt_cli.main:code_entrypoint"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dt_cli"]

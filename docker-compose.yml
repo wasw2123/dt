@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: dt-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-deep_teaching}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-deep_teaching_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-deep_teaching}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - dt_pgdata:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-deep_teaching} -d ${POSTGRES_DB:-deep_teaching}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: dt-redis
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  dt_pgdata:

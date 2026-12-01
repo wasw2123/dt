@@ -1,0 +1,49 @@
+[project]
+name = "deep-teaching-workspace"
+version = "0.1.0"
+description = "03-deep_teaching — AI 코드 학습기 워크스페이스"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "dt-shared",
+    "dt-backend",
+    "dt-cli",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.28.0",
+    "ruff>=0.8.0",
+]
+
+[tool.uv.workspace]
+members = [
+    "packages/shared",
+    "backend",
+    "cli",
+]
+
+[tool.uv.sources]
+dt-shared = { workspace = true }
+dt-backend = { workspace = true }
+dt-cli = { workspace = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "integration: 테스트 PostgreSQL(pgvector) 연결이 필요한 통합 테스트",
+    "live_llm: 실제 LLM 게이트웨이 API를 호출하는 스모크·정량 평가 테스트",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["dt_shared", "dt_backend", "dt_cli"]

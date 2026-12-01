@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dt-backend"
+version = "0.1.0"
+description = "03-deep_teaching FastAPI 백엔드 · 하이브리드 RAG · LangGraph 학습 엔진"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "dt-shared",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30.0",
+    "alembic>=1.14.0",
+    "pgvector>=0.3.6",
+    "pydantic-settings>=2.6.0",
+    "httpx>=0.28.0",
+    "pyyaml>=6.0.2",
+    "rank-bm25>=0.2.2",
+    "langgraph>=0.2.55",
+    "langgraph-checkpoint-postgres>=2.0.10",
+    "psycopg[binary,pool]>=3.2.3",
+    "argon2-cffi>=23.1.0",
+    "structlog>=24.4.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dt_backend"]
