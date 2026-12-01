@@ -1,0 +1,95 @@
+# PKB 1·2차 진단 및 2026-11-28 학습 검증 결과 기반 초기 이해도 시드
+initial_mastery:
+  # 1단계 검증 통과 (pass)
+  - slug: python-process-memory-isolation
+    status: pass
+    pass_streak: 2
+    last_note: 멀티 워커 환경에서 전역 변수 메모리가 프로세스별로 분리됨을 2회 검증 통과.
+  - slug: python-thread-shared-memory
+    status: pass
+    pass_streak: 2
+    last_note: 프로세스 내 스레드 메모리 공유 및 블로킹 격리 검증 통과.
+  - slug: python-asyncio-event-loop
+    status: pass
+    pass_streak: 2
+    last_note: 단일 스레드 이벤트 루프와 await 제어권 양보 원리 검증 통과.
+  - slug: fastapi-async-def-sync-blocking
+    status: pass
+    pass_streak: 2
+    last_note: async def 안 동기 라이브러리 호출 시 워커 전체 중단 및 def 전환 해결 검증 통과.
+  - slug: multi-worker-scheduler-duplication
+    status: pass
+    pass_streak: 2
+    last_note: 워커 4개 환경에서 인프로세스 스케줄러 4회 실행 문제와 Celery Beat 단일 분리 검증 통과.
+
+  # 방향은 맞으나 세부 메커니즘 보완 필요 (partial)
+  - slug: jwt-refresh-rotation-reuse-detection
+    status: partial
+    pass_streak: 0
+    last_note: 유예 시간 이유는 정확하나 재사용 감지 시 토큰 계열 전체 무효화 설명 보완 필요.
+  - slug: db-orm-n-plus-one
+    status: partial
+    pass_streak: 0
+    last_note: 개념과 조인/관계 로딩 방향은 이해했으나 selectinload/joinedload 실행 쿼리 비교 필요.
+  - slug: docker-image-container-volume
+    status: partial
+    pass_streak: 0
+    last_note: 볼륨 영속성은 이해, 컨테이너가 호스트 OS 커널을 공유한다는 구분 복습 필요.
+  - slug: http-idempotency-and-key
+    status: partial
+    pass_streak: 0
+    last_note: 중복 처리 방지 직감은 있으나 Idempotency-Key 저장·재응답 절차와 PUT/POST 의미 구분 필요.
+  - slug: cache-aside-invalidate-and-ttl
+    status: partial
+    pass_streak: 0
+    last_note: 덮어쓰기 경합 대신 DB 갱신 후 캐시 키 삭제(Invalidate) + TTL 안전망 패턴 정착 필요.
+  - slug: vector-embedding-cosine-similarity
+    status: partial
+    pass_streak: 0
+    last_note: 의미 벡터 표현은 이해, 코사인 거리 수식과 차원 정합성 보완 필요.
+  - slug: vector-index-hnsw-vs-btree
+    status: partial
+    pass_streak: 0
+    last_note: 근사 탐색 개념은 인지했으나 정확도(Recall)·메모리·구축 비용 트레이드오프 정리 필요.
+
+  # 1·2차 진단 오답 또는 미숙으로 우선 학습 필요 (fail)
+  - slug: http-cors-vs-csrf-preflight
+    status: fail
+    pass_streak: 0
+    last_note: CORS가 요청 도착을 막는다고 오해함. CORS는 응답 읽기만 차단하며 단순 form POST는 서버에서 실행됨.
+  - slug: http-samesite-cookie-defense
+    status: fail
+    pass_streak: 0
+    last_note: SameSite=None 쿠키 환경의 교차 출처 자동 전송과 Lax/Strict·CSRF 토큰 방어 확인 대기.
+  - slug: web-xss-and-httponly-limits
+    status: fail
+    pass_streak: 0
+    last_note: HttpOnly 쿠키가 토큰 문자열 탈취만 막고 동일 출처 내 API/갱신 대리 호출은 못 막는 한계 확인 대기.
+  - slug: db-composite-index-column-order
+    status: fail
+    pass_streak: 0
+    last_note: (created_at, user_id)가 유리하다고 오답. 동등(=) 조건 컬럼 선행, 범위·ORDER BY 후행 원리 학습 필요.
+  - slug: db-explain-analyze-plan
+    status: fail
+    pass_streak: 0
+    last_note: EXPLAIN ANALYZE로 Seq Scan vs Index Scan과 실제 스캔 행 수를 직접 검증하는 연습 필요.
+  - slug: db-lost-update-atomic-and-locks
+    status: fail
+    pass_streak: 0
+    last_note: 갱신 손실 현상은 이해했으나 원자적 UPDATE, SELECT FOR UPDATE, 낙관적 version 잠금 구분 필요.
+  - slug: db-acid-properties
+    status: fail
+    pass_streak: 0
+    last_note: Consistency를 멱등성으로 혼동했고 Isolation·Durability 정의 보완 필요.
+  - slug: security-password-argon2-bcrypt-salt
+    status: fail
+    pass_streak: 0
+    last_note: SHA-256의 고속 연산 무차별 대입 취약점과 고유 Salt + Argon2id/bcrypt 원리 학습 필요.
+  - slug: rag-grounding-architecture
+    status: fail
+    pass_streak: 0
+    last_note: RAG를 규칙집으로 오해함. 검색 문서를 프롬프트에 주입해 근거 기반 답변을 생성하는 구조 확인 필요.
+  - slug: observability-request-id-structured-logging
+    status: fail
+    pass_streak: 0
+    last_note: 간헐 장애 시 Request ID -> structlog 구조화 로그 -> 예외 스택 트레이스 추적 순서 학습 필요.

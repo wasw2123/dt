@@ -1,0 +1,257 @@
+concepts:
+  # 1. python-async (8)
+  - slug: python-process-memory-isolation
+    domain: python-async
+    name: 운영체제 프로세스와 멀티 워커 메모리 격리
+    summary: OS 프로세스는 각각 독립된 가상 메모리 공간을 할당받으므로 uvicorn 멀티 워커 환경에서 파이썬 전역 변수는 워커 간에 공유되지 않는다.
+    prerequisites: []
+
+  - slug: python-thread-shared-memory
+    domain: python-async
+    name: 스레드 실행 흐름과 프로세스 내 메모리 공유
+    summary: 동일 프로세스 내부의 스레드들은 힙과 전역 메모리를 공유하며, 한 스레드가 동기 I/O로 대기하더라도 다른 스레드는 OS 스케줄링으로 실행을 이어간다.
+    prerequisites: [python-process-memory-isolation]
+
+  - slug: python-asyncio-event-loop
+    domain: python-async
+    name: 단일 스레드 이벤트 루프와 코루틴 협력적 멀티태스킹
+    summary: asyncio 이벤트 루프는 단일 스레드에서 await 지점마다 제어권을 양보받아 다수의 비동기 I/O 작업을 번갈아 처리한다.
+    prerequisites: [python-thread-shared-memory]
+
+  - slug: fastapi-async-def-sync-blocking
+    domain: python-async
+    name: FastAPI async def 내부 동기 블로킹과 스레드 풀 위임
+    summary: async def 핸들러 안에서 await 없는 동기 블로킹 함수를 호출하면 해당 워커의 이벤트 루프 전체가 멈추므로 def 핸들러나 asyncio.to_thread를 사용해야 한다.
+    prerequisites: [python-asyncio-event-loop]
+
+  - slug: fastapi-dependency-injection-lifecycle
+    domain: python-async
+    name: FastAPI Depends 의존성 주입과 yield 자원 정리 생애주기
+    summary: FastAPI Depends와 yield 제너레이터는 요청 시작 시 의존성(DB 세션 등)을 생성하고 응답 반환 후 finally 블록에서 자원을 해제한다.
+    prerequisites: [python-asyncio-event-loop]
+
+  - slug: multi-worker-scheduler-duplication
+    domain: python-async
+    name: 멀티 워커 환경의 인프로세스 스케줄러 중복 실행 방지
+    summary: 각 웹 워커 프로세스 내부에서 APScheduler 등을 기동하면 워커 수만큼 예약 작업이 중복 실행되므로 단일 스케줄러 프로세스 분리나 분산 락이 필요하다.
+    prerequisites: [python-process-memory-isolation]
+
+  - slug: uvicorn-asgi-lifecycle
+    domain: python-async
+    name: ASGI 프로토콜과 FastAPI lifespan 애플리케이션 생애주기
+    summary: ASGI 서버(uvicorn)는 lifespan 프로토콜을 통해 프로세스 기동 시 커넥션 풀을 초기화하고 종료 시 안전하게 해제한다.
+    prerequisites: [python-process-memory-isolation, python-asyncio-event-loop]
+
+  - slug: observability-request-id-structured-logging
+    domain: python-async
+    name: X-Request-ID 상관관계 추적과 구조화 로그 디버깅
+    summary: 분산·비동기 요청마다 고유 Request ID를 컨텍스트에 바인딩하고 JSON 구조화 로그(structlog)와 예외 추적기로 장애 원인을 역추적한다.
+    prerequisites: [uvicorn-asgi-lifecycle]
+
+  # 2. db-sql (10)
+  - slug: db-btree-index-structure
+    domain: db-sql
+    name: B-tree 균형 트리 인덱스 구조와 탐색 원리
+    summary: B-tree 인덱스는 키 값을 정렬된 균형 트리로 유지하여 전체 테이블 스캔(Seq Scan) 대신 로그 시간 탐색과 정렬 범위 스캔을 수행한다.
+    prerequisites: []
+
+  - slug: db-composite-index-column-order
+    domain: db-sql
+    name: 복합 인덱스(Multicolumn Index) 컬럼 배치 순서 규칙
+    summary: 복합 인덱스 (A, B)는 선행 컬럼 A로 먼저 정렬된 뒤 동일 A 값 내에서만 B로 정렬되므로 동등(=) 조건 컬럼을 앞에, 범위·ORDER BY 컬럼을 뒤에 둔다.
+    prerequisites: [db-btree-index-structure]
+
+  - slug: db-index-write-amplification-tradeoff
+    domain: db-sql
+    name: 인덱스 추가에 따른 쓰기 성능 저하와 저장 공간 트레이드오프
+    summary: 인덱스는 SELECT 탐색을 가속하지만 INSERT/UPDATE/DELETE 시마다 인덱스 페이지 갱신 비용과 디스크·버퍼 메모리 사용량을 증가시킨다.
+    prerequisites: [db-btree-index-structure]
+
+  - slug: db-explain-analyze-plan
+    domain: db-sql
+    name: EXPLAIN ANALYZE 실행 계획 해석 (Seq Scan vs Index Scan)
+    summary: EXPLAIN ANALYZE는 쿼리를 실제 실행해 옵티마이저가 선택한 스캔 방식(Seq Scan, Index Scan, Index Only Scan), 실제 소요 시간, 읽은 행 수를 검증한다.
+    prerequisites: [db-btree-index-structure, db-composite-index-column-order]
+
+  - slug: db-acid-properties
+    domain: db-sql
+    name: 트랜잭션 ACID 네 가지 보장 속성 (원자성·일관성·격리성·지속성)
+    summary: 트랜잭션은 원자적 커밋/롤백(A), 무결성 제약 및 비즈니스 불변식 유지(C), 동시 트랜잭션 간 간섭 분리(I), 커밋 후 WAL 기반 영구 보존(D)을 보장한다.
+    prerequisites: []
+
+  - slug: db-transaction-isolation-levels
+    domain: db-sql
+    name: 트랜잭션 격리 수준 4단계와 PostgreSQL 기본 Read Committed
+    summary: 격리 수준(Read Uncommitted, Read Committed, Repeatable Read, Serializable)은 동시 실행 성능과 이상 현상(Dirty/Non-repeatable/Phantom Read) 차단 범위의 균형을 결정한다.
+    prerequisites: [db-acid-properties]
+
+  - slug: db-lost-update-atomic-and-locks
+    domain: db-sql
+    name: 갱신 손실(Lost Update) 방지 — 원자적 UPDATE·비관적 락·낙관적 락
+    summary: 동시 읽기 후 덮어쓰기로 발생하는 갱신 손실은 단일 조건부 원자적 UPDATE, SELECT FOR UPDATE 비관적 잠금, 또는 version 컬럼 낙관적 잠금으로 제어한다.
+    prerequisites: [db-acid-properties, db-transaction-isolation-levels]
+
+  - slug: db-partial-unique-index-idempotency
+    domain: db-sql
+    name: PostgreSQL 부분 유니크 인덱스(WHERE 조건)와 DB 레벨 멱등성 보장
+    summary: "조건부 UNIQUE 인덱스는 특정 조건(예: commit_sha IS NOT NULL)을 만족하는 행들에만 유일성을 강제해 경합 상황에서도 중복 삽입을 원천 차단한다."
+    prerequisites: [db-btree-index-structure, db-acid-properties]
+
+  - slug: db-orm-n-plus-one
+    domain: db-sql
+    name: ORM N+1 쿼리 발생 원인과 Eager Loading(selectinload/joinedload)
+    summary: 목록 1회 조회 후 연관 엔티티 접근마다 N번 추가 SELECT가 실행되는 문제를 JOIN 또는 IN 배치 로딩(selectinload, joinedload)으로 해결한다.
+    prerequisites: [db-btree-index-structure]
+
+  - slug: sqlalchemy-async-session-unit-of-work
+    domain: db-sql
+    name: SQLAlchemy AsyncSession 작업 단위(Unit of Work)와 expire_on_commit
+    summary: AsyncSession은 트랜잭션 내 객체 변경을 추적해 flush/commit으로 일괄 반영하며, 비동기 환경에서는 암묵적 지연 로딩 에러 방지를 위해 expire_on_commit=False를 사용한다.
+    prerequisites: [python-asyncio-event-loop, db-acid-properties]
+
+  # 3. http-security (10)
+  - slug: http-origin-and-cookie-transmission
+    domain: http-security
+    name: 출처(Origin) 정의와 브라우저 쿠키 자동 전송 규칙
+    summary: 출처는 프로토콜·호스트·포트의 3요소 조합이며, 브라우저는 대상 도메인으로 요청을 보낼 때 쿠키의 Domain/Path/SameSite 정책에 따라 저장된 쿠키를 자동 첨부한다.
+    prerequisites: []
+
+  - slug: http-cors-vs-csrf-preflight
+    domain: http-security
+    name: CORS 응답 읽기 차단 정책과 Preflight 없는 단순 요청 CSRF
+    summary: CORS는 요청 전송 차단이 아니라 브라우저가 교차 출처 JS의 응답 본문 읽기를 막는 정책이므로, Preflight 없이 전송되는 HTML form POST 기반 CSRF 상태 변경을 막지 못한다.
+    prerequisites: [http-origin-and-cookie-transmission]
+
+  - slug: http-samesite-cookie-defense
+    domain: http-security
+    name: CSRF 방어 — SameSite 쿠키 정책·CSRF 토큰·Origin 검증
+    summary: 교차 출처 상태 변경 위조(CSRF)는 SameSite=Lax/Strict 설정, 예측 불가능한 CSRF 토큰 검증, Origin 헤더 확인, 또는 Authorization 헤더 인증으로 방어한다.
+    prerequisites: [http-origin-and-cookie-transmission, http-cors-vs-csrf-preflight]
+
+  - slug: web-xss-and-httponly-limits
+    domain: http-security
+    name: 동일 출처 스크립트 주입(XSS)과 HttpOnly 쿠키의 방어 한계
+    summary: XSS는 대상 사이트 출처 내부에서 스크립트가 실행되므로 HttpOnly로 쿠키 문자열 직접 탈취는 막아도 동일 출처 API 대리 호출이나 토큰 갱신 호출 자체는 막지 못한다.
+    prerequisites: [http-origin-and-cookie-transmission]
+
+  - slug: jwt-refresh-rotation-reuse-detection
+    domain: http-security
+    name: Refresh 토큰 회전(Rotation)과 재사용 감지 시 토큰 계열 무효화
+    summary: 갱신 시마다 새 Refresh 토큰을 발급하고 이미 사용된 이전 토큰이 유예 시간 이후 재제출되면 탈취로 판단해 해당 토큰 계열 전체를 폐기한다.
+    prerequisites: [web-xss-and-httponly-limits]
+
+  - slug: http-method-semantics-and-idempotency
+    domain: http-security
+    name: HTTP 메서드(GET/PUT/DELETE/POST)의 의미적 차이와 멱등성
+    summary: 멱등성은 동일 요청을 여러 번 수행해도 서버 최종 상태가 같은 성질로, GET/PUT/DELETE는 멱등 메서드이고 리소스 생성·결제 같은 POST는 비멱등 메서드다.
+    prerequisites: []
+
+  - slug: http-idempotency-and-key
+    domain: http-security
+    name: 타임아웃 재시도 중복 처리 방지와 Idempotency-Key 설계
+    summary: 비멱등 POST 요청에 클라이언트 고유 Idempotency-Key와 서버 유니크 제약을 결합해 재시도 요청 시 비즈니스 로직 재실행 없이 저장된 기존 응답을 반환한다.
+    prerequisites: [http-method-semantics-and-idempotency, db-partial-unique-index-idempotency]
+
+  - slug: security-password-argon2-bcrypt-salt
+    domain: http-security
+    name: 비밀번호 단방향 저장 — 고유 난수 Salt와 메모리 하드 해시(Argon2id)
+    summary: SHA-256 같은 고속 해시는 GPU 무차별 대입과 레인보우 테이블에 취약하므로 비밀번호마다 고유 Salt를 붙이고 연산·메모리 비용이 큰 Argon2id/bcrypt를 사용한다.
+    prerequisites: []
+
+  - slug: security-api-token-sha256-vs-password-hash
+    domain: http-security
+    name: 고엔트로피 API 토큰의 SHA-256 해시 저장과 비밀번호 해시의 구분
+    summary: 256비트 난수 API 토큰은 엔트로피가 충분해 무차별 대입이 불가능하므로 매 요청 인증 지연을 줄이기 위해 느린 Argon2id 대신 SHA-256 단방향 해시로 저장·조회한다.
+    prerequisites: [security-password-argon2-bcrypt-salt]
+
+  - slug: webhook-hmac-constant-time-verification
+    domain: http-security
+    name: Webhook HMAC-SHA256 서명 검증과 상수 시간 비교(compare_digest)
+    summary: 외부 Webhook 수신 시 공유 비밀키로 요청 원문의 HMAC-SHA256을 계산하고 타이밍 부채널 공격을 막기 위해 hmac.compare_digest로 서명을 검증한다.
+    prerequisites: []
+
+  # 4. cache-queue (6)
+  - slug: cache-aside-read-pattern
+    domain: cache-queue
+    name: Cache-Aside(Lazy Loading) 읽기 흐름과 캐시 미스 적재
+    summary: 애플리케이션이 먼저 캐시를 조회하고 미스 시에만 DB에서 읽어 캐시에 TTL과 함께 적재한 뒤 반환하는 표준 읽기 패턴이다.
+    prerequisites: []
+
+  - slug: cache-aside-invalidate-and-ttl
+    domain: cache-queue
+    name: 데이터 수정 시 캐시 덮어쓰기 경합 문제와 키 삭제(Invalidate) + TTL
+    summary: 동시 수정 시 DB 반영 순서와 캐시 덮어쓰기 순서가 역전되면 구버전 데이터가 영구 잔류할 수 있으므로 DB 갱신 후 캐시 키를 삭제하고 안전망으로 TTL을 둔다.
+    prerequisites: [cache-aside-read-pattern, db-acid-properties]
+
+  - slug: redis-shared-cache-multi-worker
+    domain: cache-queue
+    name: 멀티 워커·다중 서버 환경에서 외부 공유 캐시(Redis) 사용 이유
+    summary: 프로세스 내부 dict 캐시는 워커마다 격리되어 한 워커의 무효화가 다른 워커에 전파되지 않으므로 모든 워커가 공유하는 Redis 외부 캐시를 사용한다.
+    prerequisites: [python-process-memory-isolation, cache-aside-read-pattern]
+
+  - slug: redis-distributed-lock-nx-ex
+    domain: cache-queue
+    name: Redis 원자적 분산 잠금(SET NX EX)과 만료 시간 설정
+    summary: 다중 프로세스 간 상호 배제가 필요할 때 Redis의 원자적 SET key token NX EX 명령으로 잠금 획득과 프로세스 비정상 종료 대비 만료 시간을 함께 설정한다.
+    prerequisites: [redis-shared-cache-multi-worker]
+
+  - slug: celery-worker-beat-separation
+    domain: cache-queue
+    name: 비동기 작업 큐(Celery Worker)와 단일 예약 발행기(Celery Beat) 분리
+    summary: 장시간 작업은 브로커(Redis)를 통해 Worker 프로세스로 비동기 분리하고, 주기 작업 발행은 단일 Beat 프로세스 1개만 담당해 중복 등록을 막는다.
+    prerequisites: [multi-worker-scheduler-duplication, redis-shared-cache-multi-worker]
+
+  - slug: docker-image-container-volume
+    domain: cache-queue
+    name: 컨테이너 이미지 레이어·호스트 커널 공유·볼륨 영속성
+    summary: 컨테이너는 별도 게스트 커널 없이 호스트 OS 커널을 공유하는 격리 프로세스이며, 컨테이너 재생성 시에도 데이터를 보존하려면 호스트/명명 볼륨을 마운트해야 한다.
+    prerequisites: [python-process-memory-isolation]
+
+  # 5. llm-rag (8)
+  - slug: vector-embedding-cosine-similarity
+    domain: llm-rag
+    name: 텍스트 밀집 벡터 임베딩과 코사인 유사도/거리 계산
+    summary: 임베딩 모델은 텍스트의 의미적 특징을 고정 차원 실수 벡터로 사상하며, 두 벡터 사이 각도의 코사인 값(또는 1 - 코사인 유사도 거리)으로 의미 근접도를 계산한다.
+    prerequisites: []
+
+  - slug: vector-index-hnsw-vs-btree
+    domain: llm-rag
+    name: 고차원 근사 최근접 이웃 인덱스(HNSW)와 B-tree의 트레이드오프
+    summary: B-tree는 1차원·복합 스칼라 정렬에는 정확하지만 고차원 벡터 거리 탐색을 처리하지 못하며, HNSW는 메모리 사용량과 약간의 재현율(Recall)을 맞바꿔 빠른 근사 탐색을 수행한다.
+    prerequisites: [db-btree-index-structure, vector-embedding-cosine-similarity]
+
+  - slug: fts-bm25-inverted-index
+    domain: llm-rag
+    name: 역색인(Inverted Index) 기반 전문 검색(FTS)과 BM25 가중치 산식
+    summary: 역색인과 BM25는 단어 빈도 포화(TF), 문서 희귀도(IDF), 문서 길이 정규화를 결합해 정확한 기술 식별자·함수명 일치 점수를 계산한다.
+    prerequisites: []
+
+  - slug: hybrid-search-rrf-fusion
+    domain: llm-rag
+    name: 키워드+벡터 하이브리드 검색과 RRF(Reciprocal Rank Fusion) 순위 병합
+    summary: 서로 점수 척도가 다른 키워드 검색 순위와 벡터 검색 순위를 1 / (k + rank) 합산(RRF)으로 정규화 없이 안정적으로 결합해 정확한 용어와 의미 검색을 동시에 확보한다.
+    prerequisites: [vector-index-hnsw-vs-btree, fts-bm25-inverted-index]
+
+  - slug: rag-grounding-architecture
+    domain: llm-rag
+    name: 검색 증강 생성(RAG) 아키텍처와 출처 인용(Citation) 검증
+    summary: RAG는 외부 지식 저장소에서 검색한 문서 청크를 프롬프트 컨텍스트로 주입해 근거 기반 응답을 생성하며, 반환된 인용 ID가 실제 검색 집합에 속하는지 검증해 환각을 억제한다.
+    prerequisites: [hybrid-search-rrf-fusion]
+
+  - slug: llm-pydantic-structured-output-validation
+    domain: llm-rag
+    name: LLM 구조화 출력(Structured Output)과 Pydantic 스키마 재검증
+    summary: 비정형 텍스트 대신 JSON 스키마를 강제하고 Pydantic 검증기로 필드 타입·열거형·참조 무결성을 검증해 실패 시 오류 사유를 피드백하며 제한 횟수 재요청한다.
+    prerequisites: []
+
+  - slug: llm-token-truncation-and-tier-routing
+    domain: llm-rag
+    name: max_tokens 출력 절단(finish_reason=length) 감지와 모델 티어 분리
+    summary: 단순 추출은 경량 모델, 복합 추론·채점은 상위 모델로 분리해 비용을 통제하고, finish_reason이 length일 때 잘린 응답 저장을 차단한다.
+    prerequisites: []
+
+  - slug: langgraph-state-graph-interrupt-checkpoint
+    domain: llm-rag
+    name: LangGraph 상태 그래프·조건부 분기·interrupt 체크포인터 영속화
+    summary: 명시적 상태 스키마와 조건부 엣지·재시도 상한으로 에이전트 루프를 제어하고, Postgres 체크포인터로 사용자 입력 대기(interrupt) 상태를 영속 저장해 세션을 재개한다.
+    prerequisites: [python-asyncio-event-loop, db-acid-properties]
