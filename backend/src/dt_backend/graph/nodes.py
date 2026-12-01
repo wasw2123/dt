@@ -1,0 +1,530 @@
+"""LangGraph node functions and conditional routers for the 2-stage drilldown learning loop."""
+
+from collections.abc import Awaitable, Callable
+from typing import Literal
+
+from langgraph.types import interrupt
+
+from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fenced_user_prompt
+from dt_backend.graph.state import (
+    MAX_DRILLDOWN_LEVEL,
+    CitationDocDict,
+    ConceptOutcomeDict,
+    ConceptTargetDict,
+    GradeLiteral,
+    RubricGrade,
+    StudyState,
+    TokenUsageDict,
+    TurnEventDict,
+    UserResumeInput,
+    verify_rubric_citations,
+)
+from dt_backend.services.llm_client import LLMClient, LLMResponse
+
+DocFetcherFn = Callable[
+    [ConceptTargetDict, str, str | None],
+    Awaitable[list[CitationDocDict]],
+]
+
+_STYLE_RULES = (
+    "설명 규칙:\n"
+    "- 비유를 쓰지 않고 정확한 기술 용어와 실행 구조로 직접 설명하세요.\n"
+    "- 다른 분야에서 기원한 용어라면 정확한 용어와 함께 기원을 짧게 병기할 수 있습니다.\n"
+    "- 제공된 공식 문서 근거에 없는 URL이나 청크 ID를 지어내지 마세요.\n"
+)
+
+_BRIEF_EXPLAIN_SYSTEM = (
+    "당신은 백엔드·AI 엔지니어의 코드 기본기를 가르치는 튜터입니다.\n"
+    "미학습·취약 개념에 대해 사용자의 실제 코드 변경 맥락과 공식 문서 근거를 바탕으로 "
+    "핵심 동작 원리를 4~6문장으로 간결하고 정확하게 설명하세요.\n"
+    + _STYLE_RULES
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
+
+_QUESTION_SYSTEM = (
+    "당신은 백엔드·AI 코드 이해도 검증 출제자입니다.\n"
+    "사용자의 실제 diff/코드와 목표 개념을 근거로, 단순 암기가 아니라 "
+    "동작 원리·예외·트레이드오프를 자기 말로 설명해야 답할 수 있는 질문 1개만 작성하세요.\n"
+    "정답이나 해설은 절대 미리 노출하지 마세요.\n"
+    + _STYLE_RULES
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
+
+_GRADE_SYSTEM = (
+    "당신은 엄격한 백엔드·AI 기술 면접 채점관입니다.\n"
+    "반드시 유효한 JSON 객체만 출력하세요:\n"
+    "{\n"
+    '  "grade": "pass | partial | fail",\n'
+    '  "matched_points": ["정확히 설명한 핵심 요소"],\n'
+    '  "missing_points": ["빠진 핵심 요소"],\n'
+    '  "misconceptions": ["반대로 이해하거나 틀린 오개념"],\n'
+    '  "feedback_summary": "비유 없이 정확한 기술 용어로 작성한 채점 피드백",\n'
+    '  "cited_chunk_ids": ["제공된 공식 문서 청크 ID만 선택"]\n'
+    "}\n"
+    "채점 기준:\n"
+    "- pass: 핵심 동작 원리와 코드 맥락을 정확히 설명했고 치명적 오개념이 0건.\n"
+    "- partial: 큰 방향은 맞으나 핵심 조건·메커니즘이 1개 이상 누락됨.\n"
+    "- fail: 핵심 원리를 설명하지 못했거나 반대로 이해한 오개념이 존재.\n"
+    + _STYLE_RULES
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
+
+_DEEP_CODE_SYSTEM = (
+    "당신은 백엔드·AI 코드 디버깅·원리 해설 튜터입니다 (1차 심화 — 코드 맥락 상세 해설).\n"
+    "사용자가 답변에서 놓친 지점과 오개념을 바로잡고, 현재 diff 코드 줄의 실제 실행 순서·"
+    "발생 가능한 버그·대안 트레이드오프를 공식 문서 근거와 함께 구체적으로 설명하세요.\n"
+    + _STYLE_RULES
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
+
+_DEEP_FUNDAMENTAL_SYSTEM = (
+    "당신은 CS·백엔드 기본기 튜터입니다 (2차 심화 — 선행 기본기 원리 분해).\n"
+    "1차 코드 해설 후에도 이해가 부족한 상태이므로, 해당 코드의 전제가 되는 선행 개념"
+    "(예: OS 프로세스·이벤트 루프, B-tree 정렬 구조, HTTP Preflight 등)을 "
+    "기초 실행 단계부터 분해해 설명하세요.\n"
+    + _STYLE_RULES
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
+
+
+def _format_docs_for_prompt(docs: list[CitationDocDict]) -> str:
+    if not docs:
+        return "(일치하는 공식 문서 근거 없음 — 코드 맥락만 근거로 인용하고 cited_chunk_ids는 [])"
+    blocks = [
+        f"[chunk_id: {d['chunk_id']}] {d['source_name']} — {d['section_title']}\n"
+        f"URL: {d['source_url']}\n"
+        f"{d['content']}"
+        for d in docs
+    ]
+    return "\n\n".join(blocks)
+
+
+def _docs_to_citation_dicts(docs: list[CitationDocDict]) -> list[dict[str, object]]:
+    return [
+        {
+            "chunk_id": d["chunk_id"],
+            "source_name": d["source_name"],
+            "section_title": d["section_title"],
+            "source_url": d["source_url"],
+        }
+        for d in docs
+    ]
+
+
+def _usage_dict(resp: LLMResponse) -> TokenUsageDict:
+    return TokenUsageDict(
+        model=resp.model,
+        prompt_tokens=resp.prompt_tokens,
+        completion_tokens=resp.completion_tokens,
+        call_count=resp.call_count,
+    )
+
+
+def _current_concept(state: StudyState) -> ConceptTargetDict:
+    return state["target_concepts"][state["concept_idx"]]
+
+
+def build_graph_nodes(
+    *,
+    llm: LLMClient,
+    doc_fetcher: DocFetcherFn,
+) -> dict[str, Callable[[StudyState], Awaitable[dict[str, object]]]]:
+    """Bind LLMClient and HybridRagRetriever adapter into stateless LangGraph node callables."""
+
+    async def load_concept_and_rag(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        docs = await doc_fetcher(concept, state["diff_context"], state["user_note"])
+        return {
+            "drilldown_level": 0,
+            "retrieved_docs": docs,
+            "current_question": None,
+            "last_user_answer": None,
+            "reveal_requested": False,
+            "last_rubric": None,
+        }
+
+    async def brief_explain(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        docs_text = _format_docs_for_prompt(state["retrieved_docs"])
+        prompt = build_fenced_user_prompt(
+            f"[목표 개념]\n{concept['name']} ({concept['slug']}): {concept['summary']}\n\n"
+            f"[공식 문서 근거]\n{docs_text}\n\n"
+            "아래 코드 맥락을 바탕으로 핵심 동작 원리를 간결히 설명하세요.",
+            {
+                "user_note": state["user_note"] or "",
+                "code_evidence": concept["code_evidence"],
+                "diff_context": state["diff_context"],
+            },
+        )
+        resp = await llm.complete(
+            _BRIEF_EXPLAIN_SYSTEM,
+            prompt,
+            tier="light",
+            temperature=0.2,
+            max_tokens=700,
+        )
+        event: TurnEventDict = {
+            "concept_id": concept["concept_id"],
+            "turn_type": "brief_explain",
+            "drilldown_level": 0,
+            "content": resp.content.strip(),
+            "rubric_result": None,
+            "citations": _docs_to_citation_dicts(state["retrieved_docs"]),
+            "token_usage": _usage_dict(resp),
+        }
+        return {"pending_turns": [*state["pending_turns"], event]}
+
+    async def generate_question(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        level = state["drilldown_level"]
+        docs_text = _format_docs_for_prompt(state["retrieved_docs"])
+
+        if level == 0:
+            focus_line = "초기 진단/확인 질문 1개를 출제하세요."
+        elif level == 1:
+            focus_line = (
+                "1차 코드 맥락 상세 해설 직후의 보완 확인 질문 1개를 출제하세요. "
+                "이전 답변에서 놓친 핵심 조건을 확인해야 합니다."
+            )
+        else:
+            focus_line = (
+                "2차 선행 기본기 원리 분해 직후의 기초 확인 질문 1개를 출제하세요. "
+                "선행 원리가 현재 코드에 어떻게 적용되는지 확인해야 합니다."
+            )
+
+        untrusted: dict[str, str] = {
+            "user_note": state["user_note"] or "",
+            "code_evidence": concept["code_evidence"],
+            "diff_context": state["diff_context"],
+        }
+        if state["last_rubric"]:
+            missing = state["last_rubric"].get("missing_points") or []
+            miscon = state["last_rubric"].get("misconceptions") or []
+            untrusted["previous_rubric_notes"] = f"누락: {missing}\n오개념: {miscon}"
+
+        prompt = build_fenced_user_prompt(
+            f"[목표 개념]\n{concept['name']} ({concept['slug']}): {concept['summary']}\n"
+            f"[단계]\ndrilldown_level={level} — {focus_line}\n"
+            f"[공식 문서 근거]\n{docs_text}",
+            untrusted,
+        )
+        resp = await llm.complete(
+            _QUESTION_SYSTEM,
+            prompt,
+            tier="light",
+            temperature=0.2,
+            max_tokens=500,
+        )
+        question_text = resp.content.strip()
+        event: TurnEventDict = {
+            "concept_id": concept["concept_id"],
+            "turn_type": "question",
+            "drilldown_level": level,
+            "content": question_text,
+            "rubric_result": None,
+            "citations": [],
+            "token_usage": _usage_dict(resp),
+        }
+        return {
+            "current_question": question_text,
+            "pending_turns": [*state["pending_turns"], event],
+        }
+
+    async def wait_user_input(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        raw_resume = interrupt(
+            {
+                "session_id": state["session_id"],
+                "concept_id": concept["concept_id"],
+                "concept_slug": concept["slug"],
+                "drilldown_level": state["drilldown_level"],
+                "question": state["current_question"],
+            }
+        )
+        resume_data: UserResumeInput = (
+            raw_resume
+            if isinstance(raw_resume, dict)
+            else {"action": "answer", "answer": str(raw_resume)}
+        )
+        action = resume_data.get("action", "answer")
+        answer_text = (resume_data.get("answer") or "").strip()
+
+        if action == "reveal":
+            return {
+                "reveal_requested": True,
+                "last_user_answer": None,
+                "pending_turns": [],
+            }
+
+        user_event: TurnEventDict = {
+            "concept_id": concept["concept_id"],
+            "turn_type": "user_answer",
+            "drilldown_level": state["drilldown_level"],
+            "content": answer_text,
+            "rubric_result": None,
+            "citations": [],
+            "token_usage": None,
+        }
+        return {
+            "reveal_requested": False,
+            "last_user_answer": answer_text,
+            "pending_turns": [user_event],
+        }
+
+    async def grade_answer(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        docs = state["retrieved_docs"]
+        docs_text = _format_docs_for_prompt(docs)
+        valid_id_list = [d["chunk_id"] for d in docs]
+
+        prompt = build_fenced_user_prompt(
+            f"[목표 개념]\n{concept['name']} ({concept['slug']}): {concept['summary']}\n\n"
+            f"[출제된 질문]\n{state['current_question'] or ''}\n\n"
+            f"[공식 문서 근거 — cited_chunk_ids는 아래 chunk_id 중에서만 선택]\n{docs_text}",
+            {
+                "user_answer": state["last_user_answer"] or "",
+                "diff_context": state["diff_context"],
+            },
+        )
+        rubric, resp = await llm.complete_structured(
+            _GRADE_SYSTEM,
+            prompt,
+            RubricGrade,
+            tier="strong",
+            temperature=0.1,
+            max_tokens=900,
+        )
+        verified = verify_rubric_citations(rubric, docs)
+        total_prompt_tokens = resp.prompt_tokens
+        total_completion_tokens = resp.completion_tokens
+        total_calls = resp.call_count
+
+        # PRD 5.2: if model hallucinated all chunk IDs when real docs exist, retry once strictly
+        if docs and verified.stripped_hallucinated_ids and not verified.valid_citations:
+            retry_prompt = (
+                f"{prompt}\n\n"
+                "[출처 검증 오류] 이전 응답의 cited_chunk_ids가 검색된 문서에 존재하지 않습니다. "
+                f"반드시 다음 허용 목록에서만 선택하세요: {valid_id_list}"
+            )
+            rubric_retry, resp_retry = await llm.complete_structured(
+                _GRADE_SYSTEM,
+                retry_prompt,
+                RubricGrade,
+                tier="strong",
+                temperature=0.1,
+                max_tokens=900,
+            )
+            verified = verify_rubric_citations(rubric_retry, docs)
+            total_prompt_tokens += resp_retry.prompt_tokens
+            total_completion_tokens += resp_retry.completion_tokens
+            total_calls += resp_retry.call_count
+
+        verified_dump: dict[str, object] = verified.model_dump()
+        citations_payload: list[dict[str, object]] = [
+            c.model_dump() for c in verified.valid_citations
+        ]
+        event: TurnEventDict = {
+            "concept_id": concept["concept_id"],
+            "turn_type": "grade_feedback",
+            "drilldown_level": state["drilldown_level"],
+            "content": verified.feedback_summary,
+            "rubric_result": verified_dump,
+            "citations": citations_payload,
+            "token_usage": TokenUsageDict(
+                model=resp.model,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                call_count=total_calls,
+            ),
+        }
+        return {
+            "last_rubric": verified_dump,
+            "pending_turns": [*state["pending_turns"], event],
+        }
+
+    async def deep_explain_code(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        docs_text = _format_docs_for_prompt(state["retrieved_docs"])
+        rubric_info = state["last_rubric"] or {}
+        prompt = build_fenced_user_prompt(
+            f"[목표 개념]\n{concept['name']} ({concept['slug']}): {concept['summary']}\n"
+            f"[출제된 질문]\n{state['current_question'] or ''}\n\n"
+            f"[공식 문서 근거]\n{docs_text}\n\n"
+            "현재 diff 코드 맥락에서의 실제 실행 동작과 주의점을 상세히 설명하세요.",
+            {
+                "user_answer": state["last_user_answer"] or "(모름 / 해설 먼저 보기 선택)",
+                "previous_rubric_notes": (
+                    f"누락: {rubric_info.get('missing_points', [])}\n"
+                    f"오개념: {rubric_info.get('misconceptions', [])}"
+                ),
+                "code_evidence": concept["code_evidence"],
+                "diff_context": state["diff_context"],
+            },
+        )
+        resp = await llm.complete(
+            _DEEP_CODE_SYSTEM,
+            prompt,
+            tier="strong",
+            temperature=0.2,
+            max_tokens=1100,
+        )
+        event: TurnEventDict = {
+            "concept_id": concept["concept_id"],
+            "turn_type": "deep_explain_code",
+            "drilldown_level": 1,
+            "content": resp.content.strip(),
+            "rubric_result": None,
+            "citations": _docs_to_citation_dicts(state["retrieved_docs"]),
+            "token_usage": _usage_dict(resp),
+        }
+        return {
+            "drilldown_level": 1,
+            "reveal_requested": False,
+            "pending_turns": [*state["pending_turns"], event],
+        }
+
+    async def deep_explain_fundamental(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        docs_text = _format_docs_for_prompt(state["retrieved_docs"])
+        prereq_text = "\n".join(f"- {s}" for s in concept["prerequisite_summaries"]) or "(없음)"
+        rubric_info = state["last_rubric"] or {}
+        prompt = build_fenced_user_prompt(
+            f"[목표 개념]\n{concept['name']} ({concept['slug']}): {concept['summary']}\n"
+            f"[선행 기본기 개념]\n{prereq_text}\n\n"
+            f"[공식 문서 근거]\n{docs_text}\n\n"
+            "선행 기본기 원리부터 단계별로 분해해 설명하세요.",
+            {
+                "user_answer": state["last_user_answer"] or "(모름 / 해설 먼저 보기 선택)",
+                "previous_rubric_notes": (
+                    f"누락: {rubric_info.get('missing_points', [])}\n"
+                    f"오개념: {rubric_info.get('misconceptions', [])}"
+                ),
+                "diff_context": state["diff_context"],
+            },
+        )
+        resp = await llm.complete(
+            _DEEP_FUNDAMENTAL_SYSTEM,
+            prompt,
+            tier="strong",
+            temperature=0.2,
+            max_tokens=1200,
+        )
+        event: TurnEventDict = {
+            "concept_id": concept["concept_id"],
+            "turn_type": "deep_explain_fundamental",
+            "drilldown_level": 2,
+            "content": resp.content.strip(),
+            "rubric_result": None,
+            "citations": _docs_to_citation_dicts(state["retrieved_docs"]),
+            "token_usage": _usage_dict(resp),
+        }
+        return {
+            "drilldown_level": 2,
+            "reveal_requested": False,
+            "pending_turns": [*state["pending_turns"], event],
+        }
+
+    async def finalize_concept(state: StudyState) -> dict[str, object]:
+        concept = _current_concept(state)
+        rubric = state["last_rubric"]
+        raw_grade = rubric.get("grade") if rubric else None
+        if raw_grade in ("pass", "partial", "fail"):
+            final_grade: GradeLiteral = raw_grade  # type: ignore[assignment]
+        else:
+            final_grade = "fail"
+
+        if state["reveal_requested"] and final_grade != "pass":
+            final_grade = "fail"
+            note_parts_prefix = ["최대 심화 단계(2차)에서 해설 보기/종료 선택 — 추후 복습 필요."]
+        else:
+            note_parts_prefix = []
+
+        note_parts: list[str] = [*note_parts_prefix]
+        if rubric:
+            summary = str(rubric.get("feedback_summary") or "").strip()
+            if summary:
+                note_parts.append(summary)
+            missing = rubric.get("missing_points")
+            if isinstance(missing, list) and missing:
+                note_parts.append("누락: " + ", ".join(str(x) for x in missing))
+            miscon = rubric.get("misconceptions")
+            if isinstance(miscon, list) and miscon:
+                note_parts.append("오개념: " + ", ".join(str(x) for x in miscon))
+        if not note_parts:
+            note_parts.append("최대 심화 단계 도달로 학습 종료 — 추후 복습 필요.")
+
+        outcome: ConceptOutcomeDict = {
+            "concept_id": concept["concept_id"],
+            "slug": concept["slug"],
+            "final_grade": final_grade,
+            "last_note": " | ".join(note_parts)[:1000],
+        }
+        return {
+            "completed_concept_outcomes": [*state["completed_concept_outcomes"], outcome],
+            "concept_idx": state["concept_idx"] + 1,
+            "reveal_requested": False,
+        }
+
+    async def mark_completed(state: StudyState) -> dict[str, object]:
+        return {"completed": True, "current_question": None}
+
+    return {
+        "load_concept_and_rag": load_concept_and_rag,
+        "brief_explain": brief_explain,
+        "generate_question": generate_question,
+        "wait_user_input": wait_user_input,
+        "grade_answer": grade_answer,
+        "deep_explain_code": deep_explain_code,
+        "deep_explain_fundamental": deep_explain_fundamental,
+        "finalize_concept": finalize_concept,
+        "mark_completed": mark_completed,
+    }
+
+
+def route_entry_mode(state: StudyState) -> Literal["brief_explain", "generate_question"]:
+    concept = _current_concept(state)
+    if concept["initial_status"] in ("unknown", "fail"):
+        return "brief_explain"
+    return "generate_question"
+
+
+def route_after_user_input(
+    state: StudyState,
+) -> Literal["deep_explain_code", "deep_explain_fundamental", "finalize_concept", "grade_answer"]:
+    if state["reveal_requested"]:
+        level = state["drilldown_level"]
+        if level == 0:
+            return "deep_explain_code"
+        if level == 1:
+            return "deep_explain_fundamental"
+        if level >= MAX_DRILLDOWN_LEVEL:
+            return "finalize_concept"
+        return "finalize_concept"
+    return "grade_answer"
+
+
+def route_after_grade(
+    state: StudyState,
+) -> Literal["finalize_concept", "deep_explain_code", "deep_explain_fundamental"]:
+    rubric = state["last_rubric"] or {}
+    if rubric.get("grade") == "pass":
+        return "finalize_concept"
+    level = state["drilldown_level"]
+    if level == 0:
+        return "deep_explain_code"
+    if level == 1:
+        return "deep_explain_fundamental"
+    if level >= MAX_DRILLDOWN_LEVEL:
+        return "finalize_concept"
+    return "finalize_concept"
+
+
+def route_after_finalize(state: StudyState) -> Literal["load_concept_and_rag", "mark_completed"]:
+    if state["concept_idx"] < len(state["target_concepts"]):
+        return "load_concept_and_rag"
+    return "mark_completed"

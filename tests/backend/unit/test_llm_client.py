@@ -14,7 +14,12 @@ class _SamplePayload(BaseModel):
     score: int
 
 
-def _ok_json(content: str, *, model: str = "gpt-5.4-mini", finish_reason: str = "stop") -> dict:
+def _ok_json(
+    content: str,
+    *,
+    model: str = "gpt-5.4-mini",
+    finish_reason: str = "stop",
+) -> dict[str, object]:
     return {
         "model": model,
         "choices": [

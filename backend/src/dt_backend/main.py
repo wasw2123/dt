@@ -5,19 +5,29 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from dt_backend.api.v1 import ingest as ingest_router
+from dt_backend.api.v1 import mastery as mastery_router
 from dt_backend.api.v1 import queue as queue_router
+from dt_backend.api.v1 import sessions as sessions_router
 from dt_backend.core.auth import get_current_user
 from dt_backend.core.config import Settings, get_settings
 from dt_backend.core.database import build_engine, build_session_factory, get_db_session
+from dt_backend.graph.state import CitationDocDict, ConceptTargetDict
+from dt_backend.graph.workflow import compile_study_graph
 from dt_backend.models.user import User
 from dt_backend.services.embedding_client import EmbeddingClient, build_embedding_client
 from dt_backend.services.llm_client import LLMClient, build_llm_client
+from dt_backend.services.rag_retriever import HybridRagRetriever
+from dt_backend.services.session_service import to_psycopg_dsn
 
 
 class HealthResponse(BaseModel):
@@ -41,6 +51,7 @@ def create_app(
     engine: AsyncEngine | None = None,
     llm_client: LLMClient | None = None,
     embedding_client: EmbeddingClient | None = None,
+    checkpointer: BaseCheckpointSaver[str] | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     owns_engine = engine is None
@@ -48,14 +59,75 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app_engine = engine or build_engine(resolved_settings.database_url)
+        session_factory = build_session_factory(app_engine)
+        resolved_llm = llm_client or build_llm_client(resolved_settings)
+        resolved_embedder = embedding_client or build_embedding_client(resolved_settings)
+        rag_retriever = HybridRagRetriever()
+
+        checkpoint_pool: AsyncConnectionPool | None = None
+        resolved_checkpointer: BaseCheckpointSaver[str]
+        if checkpointer is not None:
+            resolved_checkpointer = checkpointer
+        else:
+            checkpoint_pool = AsyncConnectionPool(
+                conninfo=to_psycopg_dsn(resolved_settings.database_url),
+                min_size=1,
+                max_size=10,
+                open=False,
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                },
+            )
+            await checkpoint_pool.open()
+            pg_saver = AsyncPostgresSaver(checkpoint_pool)
+            await pg_saver.setup()
+            resolved_checkpointer = pg_saver
+
+        async def doc_fetcher(
+            concept: ConceptTargetDict,
+            _diff_context: str,
+            user_note: str | None,
+        ) -> list[CitationDocDict]:
+            query = (
+                f"{concept['name']} {concept['summary']} "
+                f"{concept['code_evidence']} {user_note or ''}"
+            ).strip()[:600]
+            async with session_factory() as rag_db:
+                hits = await rag_retriever.retrieve(
+                    rag_db,
+                    resolved_embedder,
+                    query,
+                    domain=concept["domain"],
+                    top_k=4,
+                )
+            return [
+                CitationDocDict(
+                    chunk_id=str(h.chunk_id),
+                    source_name=h.source_name,
+                    section_title=h.section_title,
+                    source_url=h.source_url,
+                    content=h.content,
+                )
+                for h in hits
+            ]
+
         app.state.settings = resolved_settings
         app.state.engine = app_engine
-        app.state.session_factory = build_session_factory(app_engine)
-        app.state.llm_client = llm_client or build_llm_client(resolved_settings)
-        app.state.embedding_client = embedding_client or build_embedding_client(resolved_settings)
+        app.state.session_factory = session_factory
+        app.state.llm_client = resolved_llm
+        app.state.embedding_client = resolved_embedder
+        app.state.study_graph = compile_study_graph(
+            llm=resolved_llm,
+            doc_fetcher=doc_fetcher,
+            checkpointer=resolved_checkpointer,
+        )
         try:
             yield
         finally:
+            if checkpoint_pool is not None:
+                await checkpoint_pool.close()
             if owns_engine:
                 await app_engine.dispose()
 
@@ -110,6 +182,8 @@ def create_app(
 
     app.include_router(ingest_router.router, prefix="/api/v1")
     app.include_router(queue_router.router, prefix="/api/v1")
+    app.include_router(sessions_router.router, prefix="/api/v1")
+    app.include_router(mastery_router.router, prefix="/api/v1")
 
     return app
 
