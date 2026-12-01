@@ -9,16 +9,22 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from dt_backend.api.v1 import ingest as ingest_router
+from dt_backend.api.v1 import queue as queue_router
 from dt_backend.core.auth import get_current_user
 from dt_backend.core.config import Settings, get_settings
 from dt_backend.core.database import build_engine, build_session_factory, get_db_session
 from dt_backend.models.user import User
+from dt_backend.services.embedding_client import EmbeddingClient, build_embedding_client
+from dt_backend.services.llm_client import LLMClient, build_llm_client
 
 
 def create_app(
     settings: Settings | None = None,
     *,
     engine: AsyncEngine | None = None,
+    llm_client: LLMClient | None = None,
+    embedding_client: EmbeddingClient | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     owns_engine = engine is None
@@ -29,6 +35,8 @@ def create_app(
         app.state.settings = resolved_settings
         app.state.engine = app_engine
         app.state.session_factory = build_session_factory(app_engine)
+        app.state.llm_client = llm_client or build_llm_client(resolved_settings)
+        app.state.embedding_client = embedding_client or build_embedding_client(resolved_settings)
         try:
             yield
         finally:
@@ -72,6 +80,9 @@ def create_app(
             "external_sub": current_user.external_sub,
             "is_demo": current_user.is_demo,
         }
+
+    app.include_router(ingest_router.router, prefix="/api/v1")
+    app.include_router(queue_router.router, prefix="/api/v1")
 
     return app
 
