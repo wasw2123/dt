@@ -7,7 +7,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 
 _password_hasher = PasswordHasher()
-API_TOKEN_PREFIX = "dt_live_"
+API_TOKEN_PREFIX = "dt_live_"  # noqa: S105 (public non-secret key format prefix)
 
 
 def hash_password(plain_password: str) -> str:

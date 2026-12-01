@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, TypeVar
+from typing import Literal, Protocol, TypedDict, TypeVar
 
 import httpx
 import structlog
@@ -17,6 +17,34 @@ logger = structlog.get_logger(__name__)
 
 ModelTier = Literal["light", "strong"]
 T = TypeVar("T", bound=BaseModel)
+
+
+class _ChatMessage(TypedDict):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class _ResponseFormat(TypedDict):
+    type: Literal["json_object"]
+
+
+class _ChatCompletionPayload(TypedDict, total=False):
+    model: str
+    messages: list[_ChatMessage]
+    temperature: float
+    max_tokens: int
+    max_completion_tokens: int
+    response_format: _ResponseFormat
+
+
+@dataclass(frozen=True)
+class RecordedLLMCall:
+    tier: ModelTier
+    system_prompt: str
+    user_prompt: str
+    temperature: float
+    max_tokens: int
+    json_mode: bool
 
 _CODE_FENCE_RE = re.compile(r"\A```(?:json)?\s*\n(.*?)\n```\s*\Z", re.S)
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -251,8 +279,8 @@ class OpenAICompatibleLLMClient:
         url = f"{self._base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self._api_key}"}
 
-        def build_payload(*, reasoning_compat: bool) -> dict[str, Any]:
-            payload: dict[str, Any] = {
+        def build_payload(*, reasoning_compat: bool) -> _ChatCompletionPayload:
+            payload: _ChatCompletionPayload = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -373,7 +401,7 @@ class MockLLMClient:
     ) -> None:
         self._responder = responder
         self._queue = list(queued_responses or [])
-        self.calls: list[dict[str, Any]] = []
+        self.calls: list[RecordedLLMCall] = []
 
     async def complete(
         self,
@@ -386,14 +414,14 @@ class MockLLMClient:
         json_mode: bool = False,
     ) -> LLMResponse:
         self.calls.append(
-            {
-                "tier": tier,
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "json_mode": json_mode,
-            }
+            RecordedLLMCall(
+                tier=tier,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+            )
         )
         if self._queue:
             content = self._queue.pop(0)

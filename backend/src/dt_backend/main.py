@@ -1,10 +1,11 @@
-"""FastAPI application factory and Phase 1 base endpoints."""
+"""FastAPI application factory, security headers middleware, and Phase 1 endpoints."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -17,6 +18,21 @@ from dt_backend.core.database import build_engine, build_session_factory, get_db
 from dt_backend.models.user import User
 from dt_backend.services.embedding_client import EmbeddingClient, build_embedding_client
 from dt_backend.services.llm_client import LLMClient, build_llm_client
+
+
+class HealthResponse(BaseModel):
+    status: str
+    database: str
+    pgvector: bool
+    embedding_model: str
+
+
+class CurrentUserResponse(BaseModel):
+    id: str
+    email: str | None
+    auth_provider: str
+    external_sub: str | None
+    is_demo: bool
 
 
 def create_app(
@@ -49,8 +65,19 @@ def create_app(
         lifespan=lifespan,
     )
 
-    @app.get("/health")
-    async def health(db: Annotated[AsyncSession, Depends(get_db_session)]) -> dict:
+    @app.middleware("http")
+    async def add_security_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
+    @app.get("/health", response_model=HealthResponse)
+    async def health(db: Annotated[AsyncSession, Depends(get_db_session)]) -> HealthResponse:
         try:
             await db.execute(text("SELECT 1"))
             ext = await db.scalar(
@@ -59,27 +86,27 @@ def create_app(
         except SQLAlchemyError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"데이터베이스 연결 실패: {exc.__class__.__name__}",
+                detail="데이터베이스 연결을 확인할 수 없습니다.",
             ) from exc
 
-        return {
-            "status": "ok",
-            "database": "ok",
-            "pgvector": ext == "vector",
-            "embedding_model": resolved_settings.embedding_model,
-        }
+        return HealthResponse(
+            status="ok",
+            database="ok",
+            pgvector=ext == "vector",
+            embedding_model=resolved_settings.embedding_model,
+        )
 
-    @app.get("/api/v1/me")
+    @app.get("/api/v1/me", response_model=CurrentUserResponse)
     async def read_current_user(
         current_user: Annotated[User, Depends(get_current_user)],
-    ) -> dict:
-        return {
-            "id": str(current_user.id),
-            "email": current_user.email,
-            "auth_provider": current_user.auth_provider,
-            "external_sub": current_user.external_sub,
-            "is_demo": current_user.is_demo,
-        }
+    ) -> CurrentUserResponse:
+        return CurrentUserResponse(
+            id=str(current_user.id),
+            email=current_user.email,
+            auth_provider=current_user.auth_provider,
+            external_sub=current_user.external_sub,
+            is_demo=current_user.is_demo,
+        )
 
     app.include_router(ingest_router.router, prefix="/api/v1")
     app.include_router(queue_router.router, prefix="/api/v1")
