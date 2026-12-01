@@ -1,0 +1,462 @@
+"""LLMClient abstraction and OpenAI-compatible gateway adapter with safety guards."""
+
+import asyncio
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, TypeVar
+
+import httpx
+import structlog
+from pydantic import BaseModel, ValidationError
+
+from dt_backend.core.config import Settings
+
+logger = structlog.get_logger(__name__)
+
+ModelTier = Literal["light", "strong"]
+T = TypeVar("T", bound=BaseModel)
+
+_CODE_FENCE_RE = re.compile(r"\A```(?:json)?\s*\n(.*?)\n```\s*\Z", re.S)
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+class LLMClientError(RuntimeError):
+    """Raised when the LLM gateway fails, truncates unrecoverably, or violates schema."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        truncated: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.truncated = truncated
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    content: str
+    model: str
+    finish_reason: str | None
+    prompt_tokens: int
+    completion_tokens: int
+    call_count: int = 1
+
+
+class LLMClient(Protocol):
+    async def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        json_mode: bool = False,
+    ) -> LLMResponse: ...
+
+    async def complete_structured(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        max_validation_retries: int = 2,
+    ) -> tuple[T, LLMResponse]: ...
+
+
+def strip_json_code_fence(text: str) -> str:
+    stripped = text.strip()
+    match = _CODE_FENCE_RE.match(stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def _is_parameter_rejection(status_code: int, body_text: str) -> bool:
+    if status_code not in (400, 422, 502):
+        return False
+    lowered = body_text.lower()
+    keywords = ("temperature", "max_tokens", "unsupported parameter", "provider_error")
+    return any(kw in lowered for kw in keywords)
+
+
+class OpenAICompatibleLLMClient:
+    """Async OpenAI-compatible `/chat/completions` client with tier routing and safety guards."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        light_model: str = "gpt-5.4-mini",
+        strong_model: str = "gpt-5.5",
+        timeout_seconds: float = 45.0,
+        backoff_seconds: tuple[float, ...] = (1.0, 3.0),
+        max_tokens_ceiling: int = 4096,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self._light_model = light_model
+        self._strong_model = strong_model
+        self._timeout = timeout_seconds
+        self._backoff_seconds = backoff_seconds
+        self._max_tokens_ceiling = max_tokens_ceiling
+        self._http_client = http_client
+
+    def resolve_model(self, tier: ModelTier) -> str:
+        return self._light_model if tier == "light" else self._strong_model
+
+    async def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        if not self._api_key:
+            raise LLMClientError("AI_API_KEY가 설정되어 있지 않습니다.")
+
+        model = self.resolve_model(tier)
+        resp = await self._request_with_retries(
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+
+        # Guard against truncated responses (`finish_reason == "length"`): retry once with headroom
+        if resp.finish_reason == "length":
+            bumped_tokens = min(int(max_tokens * 1.8), self._max_tokens_ceiling)
+            logger.warning(
+                "llm_response_truncated_retrying",
+                model=model,
+                previous_max_tokens=max_tokens,
+                bumped_max_tokens=bumped_tokens,
+            )
+            if bumped_tokens <= max_tokens:
+                raise LLMClientError(
+                    f"응답이 최대 토큰 상한({max_tokens})에 도달해 절단되었습니다.",
+                    truncated=True,
+                )
+            retry_resp = await self._request_with_retries(
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens=bumped_tokens,
+                json_mode=json_mode,
+            )
+            combined = LLMResponse(
+                content=retry_resp.content,
+                model=retry_resp.model,
+                finish_reason=retry_resp.finish_reason,
+                prompt_tokens=resp.prompt_tokens + retry_resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens + retry_resp.completion_tokens,
+                call_count=resp.call_count + retry_resp.call_count,
+            )
+            if combined.finish_reason == "length":
+                raise LLMClientError(
+                    f"max_tokens 상향({bumped_tokens}) 재요청 후에도 응답이 절단되었습니다.",
+                    truncated=True,
+                )
+            return combined
+
+        return resp
+
+    async def complete_structured(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        max_validation_retries: int = 2,
+    ) -> tuple[T, LLMResponse]:
+        current_prompt = user_prompt
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_calls = 0
+        last_error = ""
+
+        for attempt in range(max_validation_retries + 1):
+            resp = await self.complete(
+                system_prompt,
+                current_prompt,
+                tier=tier,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=True,
+            )
+            total_prompt_tokens += resp.prompt_tokens
+            total_completion_tokens += resp.completion_tokens
+            total_calls += resp.call_count
+
+            cleaned = strip_json_code_fence(resp.content)
+            try:
+                parsed_json = json.loads(cleaned)
+                validated = response_model.model_validate(parsed_json)
+                return validated, LLMResponse(
+                    content=cleaned,
+                    model=resp.model,
+                    finish_reason=resp.finish_reason,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    call_count=total_calls,
+                )
+            except (json.JSONDecodeError, ValidationError) as exc:
+                last_error = str(exc)
+                logger.warning(
+                    "llm_structured_validation_failed",
+                    attempt=attempt + 1,
+                    schema=response_model.__name__,
+                    error=last_error[:300],
+                )
+                current_prompt = (
+                    f"{user_prompt}\n\n"
+                    "[이전 응답 형식 오류 — 반드시 수정하여 유효한 JSON 객체만 출력하세요]\n"
+                    f"{last_error[:600]}"
+                )
+
+        raise LLMClientError(
+            f"구조화 출력({response_model.__name__}) 검증이 "
+            f"{max_validation_retries + 1}회 연속 실패했습니다: {last_error[:300]}"
+        )
+
+    async def _request_with_retries(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_tokens: int,
+        json_mode: bool,
+    ) -> LLMResponse:
+        url = f"{self._base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+
+        def build_payload(*, reasoning_compat: bool) -> dict[str, Any]:
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            if reasoning_compat:
+                payload["max_completion_tokens"] = max_tokens
+            else:
+                payload["temperature"] = temperature
+                payload["max_tokens"] = max_tokens
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            return payload
+
+        owns_client = self._http_client is None
+        client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
+        reasoning_compat = False
+        param_fallback_used = False
+        calls = 0
+
+        try:
+            max_attempts = len(self._backoff_seconds) + 1
+            for attempt in range(max_attempts):
+                calls += 1
+                try:
+                    response = await client.post(
+                        url,
+                        headers=headers,
+                        json=build_payload(reasoning_compat=reasoning_compat),
+                    )
+                except (httpx.TimeoutException, httpx.RequestError) as exc:
+                    if attempt < len(self._backoff_seconds):
+                        await asyncio.sleep(self._backoff_seconds[attempt])
+                        continue
+                    raise LLMClientError(
+                        f"LLM 게이트웨이 네트워크/타임아웃 오류: {exc.__class__.__name__}"
+                    ) from exc
+
+                if response.status_code == 200:
+                    data = response.json()
+                    choice = data["choices"][0]
+                    usage = data.get("usage") or {}
+                    return LLMResponse(
+                        content=str(choice["message"].get("content") or ""),
+                        model=str(data.get("model") or model),
+                        finish_reason=choice.get("finish_reason"),
+                        prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                        completion_tokens=int(usage.get("completion_tokens", 0)),
+                        call_count=calls,
+                    )
+
+                body_text = response.text[:400]
+                # One-time compatibility fallback when a model rejects temperature/max_tokens
+                if not param_fallback_used and _is_parameter_rejection(
+                    response.status_code, body_text
+                ):
+                    param_fallback_used = True
+                    reasoning_compat = True
+                    logger.warning(
+                        "llm_parameter_fallback_to_reasoning_mode",
+                        model=model,
+                        status_code=response.status_code,
+                    )
+                    # Execute immediate compatibility call without consuming backoff budget
+                    calls += 1
+                    try:
+                        compat_resp = await client.post(
+                            url,
+                            headers=headers,
+                            json=build_payload(reasoning_compat=True),
+                        )
+                    except (httpx.TimeoutException, httpx.RequestError) as exc:
+                        raise LLMClientError(
+                            f"호환 파라미터 폴백 요청 실패: {exc.__class__.__name__}"
+                        ) from exc
+                    if compat_resp.status_code == 200:
+                        data = compat_resp.json()
+                        choice = data["choices"][0]
+                        usage = data.get("usage") or {}
+                        return LLMResponse(
+                            content=str(choice["message"].get("content") or ""),
+                            model=str(data.get("model") or model),
+                            finish_reason=choice.get("finish_reason"),
+                            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                            completion_tokens=int(usage.get("completion_tokens", 0)),
+                            call_count=calls,
+                        )
+                    response = compat_resp
+                    body_text = response.text[:400]
+
+                if (
+                    response.status_code in _RETRYABLE_STATUS_CODES
+                    and attempt < len(self._backoff_seconds)
+                ):
+                    await asyncio.sleep(self._backoff_seconds[attempt])
+                    continue
+
+                raise LLMClientError(
+                    f"LLM 게이트웨이 오류 (HTTP {response.status_code}): {body_text}",
+                    status_code=response.status_code,
+                )
+
+            raise LLMClientError("LLM 게이트웨이 재시도 한도를 초과했습니다.")
+        finally:
+            if owns_client:
+                await client.aclose()
+
+
+class MockLLMClient:
+    """Deterministic mock LLM client recording every call for unit/integration assertions."""
+
+    def __init__(
+        self,
+        responder: Callable[[str, str, ModelTier], str] | None = None,
+        *,
+        queued_responses: list[str] | None = None,
+    ) -> None:
+        self._responder = responder
+        self._queue = list(queued_responses or [])
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        self.calls.append(
+            {
+                "tier": tier,
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "json_mode": json_mode,
+            }
+        )
+        if self._queue:
+            content = self._queue.pop(0)
+        elif self._responder is not None:
+            content = self._responder(system_prompt, user_prompt, tier)
+        else:
+            raise LLMClientError("MockLLMClient에 준비된 응답이 없습니다.")
+
+        return LLMResponse(
+            content=content,
+            model=f"mock-{tier}",
+            finish_reason="stop",
+            prompt_tokens=50,
+            completion_tokens=30,
+            call_count=1,
+        )
+
+    async def complete_structured(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        max_validation_retries: int = 2,
+    ) -> tuple[T, LLMResponse]:
+        current_prompt = user_prompt
+        total_calls = 0
+        last_error = ""
+        for _ in range(max_validation_retries + 1):
+            resp = await self.complete(
+                system_prompt,
+                current_prompt,
+                tier=tier,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=True,
+            )
+            total_calls += resp.call_count
+            cleaned = strip_json_code_fence(resp.content)
+            try:
+                validated = response_model.model_validate(json.loads(cleaned))
+                return validated, LLMResponse(
+                    content=cleaned,
+                    model=resp.model,
+                    finish_reason=resp.finish_reason,
+                    prompt_tokens=resp.prompt_tokens * total_calls,
+                    completion_tokens=resp.completion_tokens * total_calls,
+                    call_count=total_calls,
+                )
+            except (json.JSONDecodeError, ValidationError) as exc:
+                last_error = str(exc)
+                current_prompt = f"{user_prompt}\n\n[Validation Error]\n{last_error}"
+        raise LLMClientError(f"Mock structured validation failed: {last_error}")
+
+
+def build_llm_client(settings: Settings) -> OpenAICompatibleLLMClient:
+    return OpenAICompatibleLLMClient(
+        base_url=settings.ai_api_base_url,
+        api_key=settings.ai_api_key,
+        light_model=settings.ai_light_model,
+        strong_model=settings.ai_strong_model,
+        timeout_seconds=settings.ai_timeout_seconds,
+    )
