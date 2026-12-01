@@ -104,6 +104,15 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
                 assert body["email"] == "owner@example.com"
                 assert body["auth_provider"] == "local"
                 assert body["external_sub"] == "sso-sub-1"
+
+        # Verify side effect in DB: valid token's last_used_at was persisted, revoked stayed None
+        async with session_factory() as db:
+            active_tok = await db.scalar(select(ApiToken).where(ApiToken.token_hash == token_hash))
+            revoked_tok = await db.scalar(
+                select(ApiToken).where(ApiToken.token_hash == revoked_hash)
+            )
+            assert active_tok is not None and active_tok.last_used_at is not None
+            assert revoked_tok is not None and revoked_tok.last_used_at is None
     finally:
         await engine.dispose()
 
@@ -177,6 +186,27 @@ async def test_schema_constraints_fts_and_pgvector_roundtrip(migrated_test_db_ur
 
             db.add(UserConceptMastery(user_id=user.id, concept_id=concept.id, status="fail"))
             await db.flush()
+
+            # Invalid mastery status must be rejected by DB CHECK constraint
+            other_concept = Concept(
+                slug="db-explain-plan-check",
+                domain="db-sql",
+                name="실행 계획 검증",
+                summary="EXPLAIN ANALYZE 검증",
+                is_seed=False,
+            )
+            db.add(other_concept)
+            await db.flush()
+            with pytest.raises(IntegrityError):
+                async with db.begin_nested():
+                    db.add(
+                        UserConceptMastery(
+                            user_id=user.id,
+                            concept_id=other_concept.id,
+                            status="mastered",
+                        )
+                    )
+                    await db.flush()
 
             # 3) DocChunk generated search_tsv + pgvector cosine distance query.
             v_target = [1.0] + [0.0] * 1023
