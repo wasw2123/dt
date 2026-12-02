@@ -1,0 +1,276 @@
+"""Rich terminal rendering helpers for dt CLI (all untrusted strings markup-escaped)."""
+
+import uuid
+
+from rich.console import Console
+from rich.markup import escape
+from rich.panel import Panel
+from rich.table import Table
+
+from dt_cli.api_client import (
+    MasteryOverview,
+    QueueListResponse,
+    SessionState,
+    StudyTurnItem,
+)
+from dt_shared.schemas import IngestResponse, MaskingReport
+
+_STATUS_SYMBOLS: dict[str, str] = {
+    "pass": "[green]○ pass[/green]",
+    "partial": "[yellow]△ partial[/yellow]",
+    "fail": "[red]× fail[/red]",
+    "unknown": "[dim]? unknown[/dim]",
+}
+
+_TURN_TITLES: dict[str, tuple[str, str]] = {
+    "brief_explain": ("핵심 원리 요약 (brief_explain)", "cyan"),
+    "question": ("확인 질문 (question)", "bright_blue"),
+    "grade_feedback": ("채점 피드백 (grade_feedback)", "magenta"),
+    "deep_explain_code": ("1차 심화 — 코드 맥락 상세 해설 (deep_explain_code)", "yellow"),
+    "deep_explain_fundamental": (
+        "2차 심화 — 선행 기본기 원리 분해 (deep_explain_fundamental)",
+        "red",
+    ),
+    "tradeoff_extra": ("트레이드오프 보충 설명", "blue"),
+}
+
+
+def format_status_badge(status: str) -> str:
+    return _STATUS_SYMBOLS.get(status, escape(status))
+
+
+def render_ingest_summary(
+    console: Console,
+    resp: IngestResponse,
+    client_report: MaskingReport,
+) -> None:
+    duplicate_tag = (
+        " [yellow](이미 수집된 커밋 — 기존 항목 재사용)[/yellow]"
+        if resp.already_ingested
+        else ""
+    )
+    lines = [
+        f"[bold]항목 ID:[/bold] {resp.ingested_item_id}{duplicate_tag}",
+        (
+            f"[bold]대기열 상태:[/bold] {escape(resp.queue_status)} "
+            f"(우선순위 점수: {resp.priority_score})"
+        ),
+    ]
+    if resp.skip_reason:
+        lines.append(f"[bold]스킵 사유:[/bold] {escape(resp.skip_reason)}")
+
+    local_masked = client_report.masked_secret_count
+    server_masked = resp.masking_report.masked_secret_count
+    lines.append(
+        f"[bold]마스킹 요약:[/bold] 유지 파일 {client_report.kept_file_count}개, "
+        f"줄 수 {client_report.final_line_count}줄, "
+        f"로컬 시크릿 치환 {local_masked}건, 서버 2차 치환 {server_masked}건"
+    )
+    if client_report.excluded_files:
+        excluded_str = ", ".join(escape(p) for p in client_report.excluded_files)
+        lines.append(f"[bold]제외된 파일:[/bold] {excluded_str}")
+    if client_report.dropped_by_file_limit:
+        dropped_str = ", ".join(escape(p) for p in client_report.dropped_by_file_limit)
+        lines.append(f"[bold]파일 상한(10개) 초과 제외:[/bold] {dropped_str}")
+    if client_report.truncated_lines:
+        lines.append("[yellow]줄 수 상한(300줄) 초과로 핵심 소스 파일 우선 절단됨[/yellow]")
+
+    console.print(Panel("\n".join(lines), title="수집 등록 완료", border_style="green"))
+
+    if resp.extracted_concepts:
+        table = Table(title="추출된 학습 개념 (상위 최대 3개)")
+        table.add_column("도메인", style="cyan")
+        table.add_column("개념", style="bold")
+        table.add_column("슬러그", style="dim")
+        table.add_column("현재 이해도")
+        for c in resp.extracted_concepts:
+            reg = " [red][재발 감지][/red]" if c.regression_detected else ""
+            table.add_row(
+                escape(c.domain),
+                escape(c.name) + reg,
+                escape(c.slug),
+                format_status_badge(c.mastery_status),
+            )
+        console.print(table)
+    else:
+        console.print("[dim]추출된 학습 개념이 없습니다.[/dim]")
+
+
+def render_queue_table(console: Console, queue: QueueListResponse) -> None:
+    if not queue.items:
+        console.print("[dim]조회 조건에 해당하는 학습 대기열 항목이 없습니다.[/dim]")
+    else:
+        table = Table(title="학습 대기열 (우선순위 순)")
+        table.add_column("항목 ID", style="cyan", no_wrap=True)
+        table.add_column("점수", justify="right", style="bold")
+        table.add_column("상태")
+        table.add_column("출처")
+        table.add_column("핵심 개념")
+        table.add_column("메모 / 커밋")
+        for item in queue.items:
+            short_id = str(item.id)[:8]
+            concept_text = (
+                ", ".join(escape(c.slug) for c in item.extracted_concepts) or "-"
+            )
+            label = item.user_note or item.commit_message or item.repo_name or "-"
+            if len(label) > 48:
+                label = label[:45] + "..."
+            table.add_row(
+                short_id,
+                str(item.priority_score),
+                escape(item.queue_status),
+                escape(item.source_type),
+                concept_text,
+                escape(label),
+            )
+        console.print(table)
+
+    summary = (
+        f"대기 중(pending): {queue.pending_count}건 | "
+        f"자동 스킵(skipped): {queue.skipped_count}건"
+    )
+    if queue.skipped_by_reason:
+        reasons = ", ".join(
+            f"{escape(k)}={v}" for k, v in sorted(queue.skipped_by_reason.items())
+        )
+        summary += f" ({reasons})"
+    console.print(f"[dim]{summary}[/dim]")
+
+
+def _render_string_list(items: object) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    return [str(x).strip() for x in items if str(x).strip()]
+
+
+def render_turn(
+    console: Console,
+    turn: StudyTurnItem,
+    concept_names: dict[uuid.UUID, str],
+) -> None:
+    if turn.turn_type == "user_answer":
+        return
+
+    title_base, color = _TURN_TITLES.get(turn.turn_type, (turn.turn_type, "white"))
+    concept_label = concept_names.get(turn.concept_id, str(turn.concept_id)[:8])
+    title = f"{title_base} — {escape(concept_label)}"
+
+    body_parts: list[str] = []
+    if turn.turn_type == "grade_feedback" and turn.rubric_result:
+        grade_val = str(turn.rubric_result.get("grade") or "")
+        body_parts.append(f"[bold]판정:[/bold] {format_status_badge(grade_val)}")
+        body_parts.append(escape(turn.content))
+
+        matched = _render_string_list(turn.rubric_result.get("matched_points"))
+        missing = _render_string_list(turn.rubric_result.get("missing_points"))
+        miscon = _render_string_list(turn.rubric_result.get("misconceptions"))
+        if matched:
+            joined = "; ".join(escape(x) for x in matched)
+            body_parts.append(f"[green]정확히 설명한 요소:[/green] {joined}")
+        if missing:
+            joined = "; ".join(escape(x) for x in missing)
+            body_parts.append(f"[yellow]누락된 요소:[/yellow] {joined}")
+        if miscon:
+            joined = "; ".join(escape(x) for x in miscon)
+            body_parts.append(f"[red]오개념:[/red] {joined}")
+        if turn.rubric_result.get("citations_unverified"):
+            body_parts.append(
+                "[yellow][출처 미검증] 검색된 공식 문서 출처와 일치하는 인용이 없습니다.[/yellow]"
+            )
+    else:
+        body_parts.append(escape(turn.content))
+
+    if turn.citations:
+        cite_lines = ["[bold]공식 문서 근거 (Citation):[/bold]"]
+        for c in turn.citations:
+            cite_lines.append(
+                f"  - {escape(c.source_name)} / {escape(c.section_title)} ({escape(c.source_url)})"
+            )
+        body_parts.append("\n".join(cite_lines))
+
+    console.print(Panel("\n\n".join(body_parts), title=title, border_style=color))
+
+
+def render_session_completion(console: Console, state: SessionState) -> None:
+    lines = [f"[bold]세션 ID:[/bold] {state.session_id} — 학습 완료"]
+    for c in state.target_concepts:
+        lines.append(
+            f"  - [{escape(c.domain)}] {escape(c.name)} ({escape(c.slug)}): "
+            f"{format_status_badge(c.current_status)}"
+        )
+    console.print(Panel("\n".join(lines), title="세션 종료", border_style="green"))
+
+
+def render_mastery_status(console: Console, overview: MasteryOverview) -> None:
+    header = (
+        f"전체 {overview.total_concepts}개 개념 | "
+        f"[green]○ pass {overview.pass_count}[/green] | "
+        f"[yellow]△ partial {overview.partial_count}[/yellow] | "
+        f"[red]× fail {overview.fail_count}[/red] | "
+        f"[dim]? unknown {overview.unknown_count}[/dim] | "
+        f"재발 경고 {overview.regression_alert_count}건 | "
+        f"복습 도래 {overview.review_due_count}건"
+    )
+    console.print(Panel(header, title="이해도 현황 요약", border_style="cyan"))
+
+    dom_table = Table(title="도메인별 이해도 분포")
+    dom_table.add_column("도메인", style="cyan")
+    dom_table.add_column("전체", justify="right")
+    dom_table.add_column("○ pass", justify="right", style="green")
+    dom_table.add_column("△ partial", justify="right", style="yellow")
+    dom_table.add_column("× fail", justify="right", style="red")
+    dom_table.add_column("? unknown", justify="right", style="dim")
+    dom_table.add_column("재발", justify="right")
+    dom_table.add_column("복습도래", justify="right")
+    for d in overview.domains:
+        dom_table.add_row(
+            escape(d.domain),
+            str(d.total),
+            str(d.pass_count),
+            str(d.partial_count),
+            str(d.fail_count),
+            str(d.unknown_count),
+            str(d.regression_count),
+            str(d.review_due_count),
+        )
+    console.print(dom_table)
+
+    if overview.alerts:
+        alert_table = Table(title="재발 경고 및 복습 도래 개념")
+        alert_table.add_column("도메인", style="cyan")
+        alert_table.add_column("개념")
+        alert_table.add_column("상태")
+        alert_table.add_column("사유")
+        for c in overview.alerts[:10]:
+            flags: list[str] = []
+            if c.regression_flagged:
+                flags.append("위험 패턴 재발")
+            if c.review_due:
+                flags.append("복습 주기 도래")
+            alert_table.add_row(
+                escape(c.domain),
+                f"{escape(c.name)} ({escape(c.slug)})",
+                format_status_badge(c.status),
+                ", ".join(flags),
+            )
+        console.print(alert_table)
+
+    if overview.weak_concepts:
+        weak_table = Table(title="취약 개념 (fail / partial)")
+        weak_table.add_column("도메인", style="cyan")
+        weak_table.add_column("슬러그", style="bold")
+        weak_table.add_column("상태")
+        weak_table.add_column("채점 횟수", justify="right")
+        weak_table.add_column("최근 메모")
+        for c in overview.weak_concepts[:15]:
+            note = c.last_note or "-"
+            if len(note) > 60:
+                note = note[:57] + "..."
+            weak_table.add_row(
+                escape(c.domain),
+                escape(c.slug),
+                format_status_badge(c.status),
+                str(c.recent_feedback_count),
+                escape(note),
+            )
+        console.print(weak_table)
