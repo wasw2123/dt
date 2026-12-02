@@ -2,13 +2,13 @@
 
 import ast
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from unidiff import PatchSet, UnidiffParseError
 
-from dt_shared.sanitizer import is_excluded_path, mask_secrets_in_text
+from dt_shared.sanitizer import TRUNCATION_MARKER_PREFIX, is_excluded_path, mask_secrets_in_text
 from dt_shared.schemas import DiffParseSummary, FileContextSnippet, HunkRange, ParsedFileDiff
 
 DOCS_OR_TRIVIAL_NAMES = frozenset(
@@ -194,6 +194,8 @@ def _parse_truncated_fallback(diff_text: str) -> list[ParsedFileDiff]:
                 cur_hunks.append(HunkRange(target_start=t_start, target_length=t_len))
                 target_line_cursor = t_start
         elif target_line_cursor is not None:
+            if line.startswith(TRUNCATION_MARKER_PREFIX):
+                continue
             if line.startswith("+") and not line.startswith("+++"):
                 cur_added += 1
                 cur_added_nos.append(target_line_cursor)
@@ -212,10 +214,13 @@ def parse_unified_diff(diff_text: str) -> DiffParseSummary:
     if not diff_text.strip():
         return DiffParseSummary()
 
-    try:
-        files = _parse_with_unidiff(diff_text)
-    except UnidiffParseError:
+    if TRUNCATION_MARKER_PREFIX in diff_text:
         files = _parse_truncated_fallback(diff_text)
+    else:
+        try:
+            files = _parse_with_unidiff(diff_text)
+        except UnidiffParseError:
+            files = _parse_truncated_fallback(diff_text)
 
     return _summarize_files(files)
 
@@ -428,3 +433,38 @@ def extract_file_contexts(
             )
 
     return contexts
+
+
+def select_file_contexts_round_robin(
+    contexts: Sequence[FileContextSnippet],
+    max_snippets: int,
+) -> list[FileContextSnippet]:
+    """Select up to max_snippets round-robin across files to prevent early-file starvation."""
+    if max_snippets <= 0 or not contexts:
+        return []
+    if len(contexts) <= max_snippets:
+        return list(contexts)
+
+    buckets: dict[str, list[FileContextSnippet]] = {}
+    order: list[str] = []
+    for ctx in contexts:
+        if ctx.file_path not in buckets:
+            buckets[ctx.file_path] = []
+            order.append(ctx.file_path)
+        buckets[ctx.file_path].append(ctx)
+
+    selected: list[FileContextSnippet] = []
+    layer = 0
+    while len(selected) < max_snippets:
+        progressed = False
+        for path in order:
+            items = buckets[path]
+            if layer < len(items):
+                selected.append(items[layer])
+                progressed = True
+                if len(selected) >= max_snippets:
+                    break
+        if not progressed:
+            break
+        layer += 1
+    return selected

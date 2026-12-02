@@ -2,12 +2,14 @@
 
 from dt_shared.sanitizer import (
     SanitizePolicy,
+    detect_truncated_files_in_diff,
     file_priority_tier,
     is_excluded_path,
     mask_secrets_in_text,
     sanitize_code_text,
     sanitize_diff,
 )
+from dt_shared.schemas import DEFAULT_MAX_DIFF_LINES
 
 
 def test_excluded_paths_cover_env_keys_locks_and_build_dirs() -> None:
@@ -194,3 +196,85 @@ def test_dual_layer_sanitize_diff_is_strictly_idempotent_on_second_pass() -> Non
     second_text, second_report = sanitize_diff(first_text)
     assert second_text == first_text
     assert second_report.masked_secret_count == 0
+
+
+def _make_diff_block(path: str, body_lines: int) -> str:
+    body = "\n".join(f"+line_{i} = '{path}:{i}'" for i in range(body_lines))
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        f"@@ -1,0 +1,{body_lines} @@\n"
+        f"{body}\n"
+    )
+
+
+def test_fair_share_truncation_preserves_all_tier1_files_and_is_idempotent() -> None:
+    """Reproduce 4-file commit shape (233 / 73 / 468 / 195 lines): no late core file may vanish."""
+    assert SanitizePolicy().max_lines == DEFAULT_MAX_DIFF_LINES == 1000
+
+    raw_diff = "".join(
+        [
+            _make_diff_block("backend/api/auth.py", 233),
+            _make_diff_block("backend/core/auth.py", 73),
+            _make_diff_block("backend/services/demo_samples.py", 468),
+            _make_diff_block("backend/services/rate_limiter.py", 195),
+        ]
+    )
+
+    # Under default 1000-line cap, all 4 files fit completely (985 lines total)
+    full_text, full_report = sanitize_diff(raw_diff)
+    assert full_report.truncated_lines is False
+    assert full_report.kept_file_count == 4
+    assert full_report.truncated_files == []
+    assert "diff --git a/backend/services/rate_limiter.py" in full_text
+
+    # Under tighter 500-line cap, water-filling keeps small core/auth.py 100% intact
+    # and guarantees late rate_limiter.py survives with fair-share budget instead of 0 lines
+    capped_text, capped_report = sanitize_diff(
+        raw_diff,
+        policy=SanitizePolicy(max_files=10, max_lines=500),
+    )
+    assert capped_report.truncated_lines is True
+    assert capped_report.final_line_count == 500
+    assert capped_report.kept_file_count == 4
+    assert capped_report.dropped_by_line_limit == []
+    assert "backend/core/auth.py" not in capped_report.truncated_files
+    assert set(capped_report.truncated_files) == {
+        "backend/api/auth.py",
+        "backend/services/demo_samples.py",
+        "backend/services/rate_limiter.py",
+    }
+    assert "diff --git a/backend/services/rate_limiter.py" in capped_text
+    assert "line_72 = 'backend/core/auth.py:72'" in capped_text
+    assert set(detect_truncated_files_in_diff(capped_text)) == set(capped_report.truncated_files)
+
+    # 2nd pass on already fair-share truncated diff must be strictly idempotent
+    second_text, second_report = sanitize_diff(
+        capped_text,
+        policy=SanitizePolicy(max_files=10, max_lines=500),
+    )
+    assert second_text == capped_text
+    assert second_report.truncated_lines is False
+    assert second_report.masked_secret_count == 0
+
+
+def test_tight_budget_drops_lower_tier_cleanly_and_reports_exact_kept_file_count() -> None:
+    raw_diff = "".join(
+        [
+            _make_diff_block("src/core.py", 14),  # 18 lines total (Tier 1)
+            _make_diff_block("README.md", 30),  # 34 lines total (Tier 3)
+        ]
+    )
+
+    sanitized, report = sanitize_diff(
+        raw_diff,
+        policy=SanitizePolicy(max_files=10, max_lines=20),
+    )
+
+    # Tier 1 takes 18 lines; remaining 2 lines < MIN_LINES_PER_INCLUDED_FILE so README.md is dropped
+    assert report.truncated_lines is True
+    assert report.kept_file_count == 1
+    assert report.dropped_by_line_limit == ["README.md"]
+    assert "diff --git a/src/core.py" in sanitized
+    assert "diff --git a/README.md" not in sanitized
