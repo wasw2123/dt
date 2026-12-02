@@ -136,7 +136,7 @@ class OpenAICompatibleLLMClient:
         strong_model: str = "gpt-5.5",
         timeout_seconds: float = 45.0,
         backoff_seconds: tuple[float, ...] = (1.0, 3.0),
-        max_tokens_ceiling: int = 4096,
+        max_tokens_ceiling: int = 8192,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -178,7 +178,11 @@ class OpenAICompatibleLLMClient:
 
         # Guard against truncated responses (`finish_reason == "length"`): retry once with headroom
         if resp.finish_reason == "length":
-            bumped_tokens = min(int(max_tokens * 1.8), self._max_tokens_ceiling)
+            if model in self._reasoning_compat_models:
+                # Reasoning models share max_completion_tokens across thinking + output tokens
+                bumped_tokens = min(max(int(max_tokens * 3), 4096), self._max_tokens_ceiling)
+            else:
+                bumped_tokens = min(int(max_tokens * 1.8), self._max_tokens_ceiling)
             logger.warning(
                 "llm_response_truncated_retrying",
                 model=model,

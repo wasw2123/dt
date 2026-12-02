@@ -162,22 +162,16 @@ class StudySessionService:
         user: User,
         ingested_item_id: uuid.UUID,
     ) -> SessionStateResponse:
-        # 1. Lock the parent IngestedItem (strictly scoped to user.id to block IDOR)
-        try:
-            item = await db.scalar(
-                select(IngestedItem)
-                .where(
-                    IngestedItem.id == ingested_item_id,
-                    IngestedItem.user_id == user.id,
-                )
-                .with_for_update(nowait=True)
+        # 1. Lock the parent IngestedItem (waiting FOR UPDATE so concurrent session-start
+        #    requests cleanly serialize and the 2nd call idempotently resumes the active session)
+        item = await db.scalar(
+            select(IngestedItem)
+            .where(
+                IngestedItem.id == ingested_item_id,
+                IngestedItem.user_id == user.id,
             )
-        except DBAPIError as exc:
-            if _is_lock_not_available(exc):
-                raise SessionConflictError(
-                    "동일 학습 항목의 세션을 생성 중입니다. 잠시 후 다시 시도하세요."
-                ) from exc
-            raise
+            .with_for_update()
+        )
 
         if item is None:
             raise SessionNotFoundError("해당 학습 항목을 찾을 수 없습니다.")

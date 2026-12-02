@@ -75,7 +75,8 @@ _GRADE_SYSTEM = (
 _DEEP_CODE_SYSTEM = (
     "당신은 백엔드·AI 코드 디버깅·원리 해설 튜터입니다 (1차 심화 — 코드 맥락 상세 해설).\n"
     "사용자가 답변에서 놓친 지점과 오개념을 바로잡고, 현재 diff 코드 줄의 실제 실행 순서·"
-    "발생 가능한 버그·대안 트레이드오프를 공식 문서 근거와 함께 구체적으로 설명하세요.\n"
+    "발생 가능한 버그·대안 트레이드오프를 공식 문서 근거와 함께 "
+    "6~10문장 내로 밀도 있게 설명하세요.\n"
     + _STYLE_RULES
     + "\n"
     + ANTI_INJECTION_SYSTEM_CLAUSE
@@ -85,7 +86,7 @@ _DEEP_FUNDAMENTAL_SYSTEM = (
     "당신은 CS·백엔드 기본기 튜터입니다 (2차 심화 — 선행 기본기 원리 분해).\n"
     "1차 코드 해설 후에도 이해가 부족한 상태이므로, 해당 코드의 전제가 되는 선행 개념"
     "(예: OS 프로세스·이벤트 루프, B-tree 정렬 구조, HTTP Preflight 등)을 "
-    "기초 실행 단계부터 분해해 설명하세요.\n"
+    "기초 실행 단계부터 6~10문장 내로 밀도 있게 분해해 설명하세요.\n"
     + _STYLE_RULES
     + "\n"
     + ANTI_INJECTION_SYSTEM_CLAUSE
@@ -297,7 +298,7 @@ def build_graph_nodes(
             RubricGrade,
             tier="strong",
             temperature=0.1,
-            max_tokens=900,
+            max_tokens=2400,
         )
         verified = verify_rubric_citations(rubric, docs)
         total_prompt_tokens = resp.prompt_tokens
@@ -317,7 +318,7 @@ def build_graph_nodes(
                 RubricGrade,
                 tier="strong",
                 temperature=0.1,
-                max_tokens=900,
+                max_tokens=2400,
             )
             verified = verify_rubric_citations(rubric_retry, docs)
             total_prompt_tokens += resp_retry.prompt_tokens
@@ -371,7 +372,7 @@ def build_graph_nodes(
             prompt,
             tier="strong",
             temperature=0.2,
-            max_tokens=1100,
+            max_tokens=3000,
         )
         event: TurnEventDict = {
             "concept_id": concept["concept_id"],
@@ -412,7 +413,7 @@ def build_graph_nodes(
             prompt,
             tier="strong",
             temperature=0.2,
-            max_tokens=1200,
+            max_tokens=3200,
         )
         event: TurnEventDict = {
             "concept_id": concept["concept_id"],
