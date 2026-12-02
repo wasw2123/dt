@@ -37,8 +37,11 @@ export interface MaskingReport {
   kept_file_count: number;
   excluded_files: string[];
   dropped_by_file_limit: string[];
+  dropped_by_line_limit?: string[];
+  truncated_files?: string[];
   original_line_count: number;
   final_line_count: number;
+  max_lines_limit?: number;
   truncated_lines: boolean;
   masked_secret_count: number;
 }

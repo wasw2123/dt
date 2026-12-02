@@ -15,6 +15,7 @@ from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fen
 from dt_backend.models import Concept, UserConceptMastery
 from dt_backend.services.embedding_client import EmbeddingClient
 from dt_backend.services.llm_client import LLMClient
+from dt_shared.diff_parser import select_file_contexts_round_robin
 from dt_shared.schemas import DiffParseSummary, FileContextSnippet
 
 # Empirically calibrated on BAAI/bge-m3 (1024d) Korean/English technical concepts:
@@ -215,7 +216,7 @@ _EXTRACTION_SYSTEM_PROMPT = (
       "domain": "python-async | db-sql | http-security | cache-queue | llm-rag | general",
       "name": "개념 이름 (한국어/정확한 기술 용어)",
       "summary": "이 개념의 핵심 원리 1~2문장 요약",
-      "code_evidence": "해당 개념이 드러난 파일/심볼/코드 근거",
+      "code_evidence": "정확한 파일 경로(예: backend/src/app.py), 함수/클래스 심볼, 코드 근거",
       "regression_risk": false,
       "risk_reason": null
     }
@@ -262,10 +263,11 @@ class ConceptExtractorService:
             sections["user_note"] = user_note
         sections["sanitized_diff"] = diff_text
         if file_contexts:
+            chosen_contexts = select_file_contexts_round_robin(file_contexts, 12)
             ctx_blocks = [
                 f"--- {c.file_path} ({c.symbol_name or f'L{c.start_line}-L{c.end_line}'}) ---\n"
                 f"{c.content}"
-                for c in file_contexts[:6]
+                for c in chosen_contexts
             ]
             sections["file_contexts"] = "\n\n".join(ctx_blocks)
 
