@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+!.env.prod.example
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+celerybeat-schedule*
+frontend/node_modules
+frontend/.next
+.next
+tests
+docs

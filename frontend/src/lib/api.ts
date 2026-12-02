@@ -30,6 +30,9 @@ export class DTClientError extends Error {
 
 export function resolveApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (configured === "same-origin" || configured === "/") {
+    return "";
+  }
   if (configured) {
     return configured.replace(/\/+$/, "");
   }

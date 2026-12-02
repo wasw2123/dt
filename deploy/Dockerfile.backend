@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1.7
+FROM python:3.13-slim AS builder
+
+COPY --from=ghcr.io/astral-sh/uv:0.7.12 /uv /uvx /bin/
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never
+
+WORKDIR /app
+
+# Copy workspace manifests first for deterministic dependency layer caching
+COPY pyproject.toml uv.lock ./
+COPY packages/shared/pyproject.toml packages/shared/pyproject.toml
+COPY backend/pyproject.toml backend/pyproject.toml
+COPY cli/pyproject.toml cli/pyproject.toml
+
+RUN uv sync --frozen --no-dev --no-install-workspace --package dt-backend
+
+# Copy source packages, migrations, and curated official doc seeds
+COPY packages/shared/src packages/shared/src
+COPY backend/src backend/src
+COPY backend/alembic.ini backend/alembic.ini
+COPY backend/alembic backend/alembic
+COPY cli/src cli/src
+COPY seeds seeds
+
+RUN uv sync --frozen --no-dev --package dt-backend
+
+FROM python:3.13-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:$PATH"
+
+RUN groupadd --system --gid 1001 dtuser \
+    && useradd --system --uid 1001 --gid dtuser --create-home dtuser
+
+WORKDIR /app
+
+COPY --from=builder --chown=dtuser:dtuser /app/.venv /app/.venv
+COPY --from=builder --chown=dtuser:dtuser /app/packages/shared/src /app/packages/shared/src
+COPY --from=builder --chown=dtuser:dtuser /app/backend/src /app/backend/src
+COPY --from=builder --chown=dtuser:dtuser /app/backend/alembic.ini /app/backend/alembic.ini
+COPY --from=builder --chown=dtuser:dtuser /app/backend/alembic /app/backend/alembic
+COPY --from=builder --chown=dtuser:dtuser /app/seeds /app/seeds
+
+USER dtuser
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+
+CMD ["uvicorn", "dt_backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

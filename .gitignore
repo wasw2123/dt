@@ -1,5 +1,8 @@
 .env
-.venv/
+.env.*
+!.env.example
+!.env.prod.example
+.venv
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -12,3 +15,4 @@ pgdata/
 dist/
 build/
 *.egg-info/
+celerybeat-schedule*
