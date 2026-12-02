@@ -175,6 +175,7 @@ export interface TokenUsageData {
   prompt_tokens?: number;
   completion_tokens?: number;
   call_count?: number;
+  latency_ms?: number;
 }
 
 export interface StudyTurnItem {

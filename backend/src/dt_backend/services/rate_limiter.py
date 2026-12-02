@@ -153,6 +153,12 @@ class RedisSlidingWindowRateLimiter:
             daily_remaining=int(raw[2]),
         )
 
+    async def ping(self) -> bool:
+        try:
+            return bool(await self._redis.ping())
+        except Exception:
+            return False
+
     async def close(self) -> None:
         await self._redis.aclose()
 

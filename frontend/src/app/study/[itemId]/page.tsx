@@ -303,6 +303,9 @@ export default function StudySessionPage() {
           <div className="mt-2 text-right font-mono text-[10px] text-slate-400">
             {turn.token_usage.model} · in {turn.token_usage.prompt_tokens ?? 0} / out{" "}
             {turn.token_usage.completion_tokens ?? 0}
+            {typeof turn.token_usage.latency_ms === "number" && turn.token_usage.latency_ms > 0
+              ? ` · ${(turn.token_usage.latency_ms / 1000).toFixed(1)}s`
+              : ""}
           </div>
         )}
       </article>
