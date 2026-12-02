@@ -100,9 +100,11 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
                 assert health_res.headers["X-Content-Type-Options"] == "nosniff"
                 assert health_res.headers["X-Frame-Options"] == "DENY"
                 assert health_res.headers["Referrer-Policy"] == "no-referrer"
+                assert len(health_res.headers["X-Request-ID"]) == 32
                 assert health_res.json() == {
                     "status": "ok",
                     "database": "ok",
+                    "redis": "ok",
                     "pgvector": True,
                     "embedding_model": settings.embedding_model,
                 }

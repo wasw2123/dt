@@ -99,20 +99,36 @@
 
 ---
 
-## 5. 품질 게이트 공통 명령어
+## 5. Phase 3 마일스톤 통과 게이트
+
+| 마일스톤 | 통과 기준 | 현재 상태 |
+|---|---|---|
+| **M3.1 정량 평가 (`tests/eval/`)** | 25건 골든 JSONL(5도메인 균등, 비유도 증상 질의), 전역 23청크 하이브리드 vs 벡터 단독 Recall@5(`100.0%` vs `96.0%`)·MRR(`0.9280` vs `0.8613`), 라이브 `gpt-5.5` 채점 일치율 `88.0%`(≥85%)·오답 오탐률 `0.0%`(<5%)·Citation 근거율 `97.6%`(≥95%) 통과 및 [EVAL_REPORT.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/EVAL_REPORT.md) 생성 | **완료** |
+| **M3.2 관측성 · `X-Request-ID` · 사용량 계측** | `X-Request-ID` CRLF/인젝션 방어 및 응답 헤더 전파, `structlog` JSON 민감정보 스크러빙(Bearer/비밀번호/`sk-` 유출 0건), LLM `latency_ms` 영속화, 테넌트 격리 세션/사용자별 집계 API(`/api/v1/metrics/*`, IDOR 404) 단위·통합 테스트 통과 | **완료** |
+| **M3.3 클라우드 HTTPS 배포 패키징 · 문서** | 멀티 스테이지 비루트 `Dockerfile.backend`/`Dockerfile.frontend`(Next.js `standalone`), 단일 출처 자동 HTTPS `deploy/Caddyfile`(SSE `flush_interval -1`), 내부 전용 DB/Redis `docker-compose.prod.yml` 구문 검증, [DEPLOYMENT.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/DEPLOYMENT.md)·[README.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/README.md) 완성 | **완료** |
+
+---
+
+## 6. 품질 게이트 공통 명령어
 
 ```bash
 # 1. Python 정적 린트 (ruff S 보안 규칙 + ANN401 Any 금지 포함)
 uv run ruff check packages backend cli tests
 
-# 2. 계층 1 단위 및 CLI 테스트 (DB/네트워크 불필요)
-uv run pytest tests/shared tests/backend/unit tests/cli -v
+# 2. 계층 1 단위 · CLI · 평가 데이터셋 정합성 테스트 (DB/네트워크 불필요)
+uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
 
-# 3. 계층 2 통합 테스트 (Docker PostgreSQL + Redis + Ollama bge-m3 기동 필요)
+# 3. 계층 2 통합 테스트 및 전역 RAG 정량 평가 (Docker PostgreSQL + Redis + Ollama bge-m3 기동 필요)
 docker compose up -d --wait
 uv run pytest -m integration -v
 
-# 4. Frontend 정적 타입 검사 및 프로덕션 빌드 (TypeScript strict, any 0건)
+# 4. 계층 4 라이브 정량 평가 25건 (docs/EVAL_REPORT.md 갱신)
+uv run pytest tests/eval/test_live_rubric_eval.py -m live_llm -v -s
+
+# 5. Frontend 정적 타입 검사 및 프로덕션 빌드 (TypeScript strict, any 0건)
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
+
+# 6. 프로덕션 Compose 설정 구문 검증
+docker compose -f docker-compose.prod.yml --env-file .env.prod.example config --quiet
 ```
