@@ -1,0 +1,568 @@
+"""Layer 3 CLI tests: zero-leak local pre-masking proof, PRD 5.1 edge cases, and study loop."""
+
+import json
+import shutil
+import subprocess
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from dt_cli import main as cli_main
+from dt_cli.api_client import DTAPIClient
+from dt_cli.config import CLIConfig, CLIConfigError, load_cli_config
+from dt_cli.git_collector import CollectorError, validate_git_ref
+from dt_shared.sanitizer import sanitize_diff
+
+runner = CliRunner()
+
+
+def _git(repo: Path, *args: str) -> str:
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    proc = subprocess.run(  # noqa: S603 (test helper invoking resolved git binary)
+        [git_bin, *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_temp_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init")
+    _git(path, "config", "user.email", "dev@example.com")
+    _git(path, "config", "user.name", "Test Dev")
+    return path
+
+
+def _install_mock_client(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: httpx.MockTransport,
+) -> None:
+    def _factory(cfg: CLIConfig) -> DTAPIClient:
+        return DTAPIClient(cfg, transport=handler)
+
+    monkeypatch.setattr(cli_main, "_client_factory", _factory)
+
+
+def test_cli_config_priority_and_url_scheme_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        'api_url = "https://from-file.example"\napi_token = "dt_live_from_file"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DT_API_URL", raising=False)
+    monkeypatch.delenv("DT_API_TOKEN", raising=False)
+
+    loaded = load_cli_config(config_path=cfg_file)
+    assert loaded.api_url == "https://from-file.example"
+    assert loaded.require_token() == "dt_live_from_file"
+
+    monkeypatch.setenv("DT_API_URL", "http://localhost:8000/")
+    monkeypatch.setenv("DT_API_TOKEN", "dt_live_from_env")
+    env_loaded = load_cli_config(config_path=cfg_file)
+    assert env_loaded.api_url == "http://localhost:8000"
+    assert env_loaded.require_token() == "dt_live_from_env"
+
+    with pytest.raises(CLIConfigError):
+        load_cli_config(api_url_override="file:///etc/passwd", config_path=cfg_file)
+
+    with pytest.raises(CollectorError):
+        validate_git_ref("--output=/tmp/evil")
+    with pytest.raises(CollectorError):
+        validate_git_ref("HEAD; rm -rf /")
+
+
+def test_dt_commit_local_pre_masking_proves_zero_secrets_on_http_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_temp_git_repo(tmp_path / "repo")
+    # Remote URL contains embedded credentials that must NEVER leak
+    _git(
+        repo,
+        "remote",
+        "add",
+        "origin",
+        "https://ghuser:RemotePatSecret99@github.com/wasw2123/demo.git",
+    )
+
+    (repo / "app").mkdir()
+    (repo / "app" / "db_auth.py").write_text(
+        'DATABASE_URL = "postgresql://admin:SuperLeakDB99!@db.internal:5432/prod"\n'
+        'OPENAI_KEY = "sk-proj-fakekey9876543210abcdef"\n'
+        'GH_PAT = "ghp_FakeToken1234567890abcdef123456"\n'
+        'AWS_KEY = "AKIAIOSFODNN7EXAMPLE"\n'
+        "\n"
+        "def load_orders(user_id: int) -> str:\n"
+        '    return f"SELECT * FROM orders WHERE user_id = {user_id}"\n',
+        encoding="utf-8",
+    )
+    (repo / ".env").write_text(
+        "MASTER_SECRET=DoNotEverSendEnvValue\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "feat: add auth helper with Bearer eyJhbGciOi.fakejwt.sig12345",
+    )
+
+    captured_raw_bodies: list[str] = []
+    item_id = uuid.uuid4()
+    concept_id = uuid.uuid4()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/ingest/commit"
+        assert request.headers["Authorization"] == "Bearer dt_live_testtoken"
+        captured_raw_bodies.append(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "ingested_item_id": str(item_id),
+                "already_ingested": False,
+                "queue_status": "pending",
+                "priority_score": 100,
+                "skip_reason": None,
+                "extracted_concepts": [
+                    {
+                        "concept_id": str(concept_id),
+                        "slug": "db-composite-index-column-order",
+                        "name": "복합 인덱스 컬럼 순서",
+                        "domain": "db-sql",
+                        "mastery_status": "fail",
+                        "regression_detected": False,
+                    }
+                ],
+                "masking_report": {
+                    "original_file_count": 1,
+                    "kept_file_count": 1,
+                    "excluded_files": [],
+                    "dropped_by_file_limit": [],
+                    "original_line_count": 12,
+                    "final_line_count": 12,
+                    "truncated_lines": False,
+                    "masked_secret_count": 0,
+                },
+            },
+        )
+
+    _install_mock_client(monkeypatch, httpx.MockTransport(_handler))
+    monkeypatch.chdir(repo)
+
+    result = runner.invoke(
+        cli_main.app,
+        [
+            "commit",
+            "--msg",
+            "확인 필요 api_key=sk-note1234567890abcdef",
+            "--api-url",
+            "http://test-backend",
+            "--token",
+            "dt_live_testtoken",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert len(captured_raw_bodies) == 1
+
+    raw_wire = captured_raw_bodies[0]
+    forbidden_secrets = [
+        "SuperLeakDB99!",
+        "sk-proj-fakekey9876543210abcdef",
+        "ghp_FakeToken1234567890abcdef123456",
+        "AKIAIOSFODNN7EXAMPLE",
+        "DoNotEverSendEnvValue",
+        "eyJhbGciOi.fakejwt.sig12345",
+        "RemotePatSecret99",
+        "sk-note1234567890abcdef",
+    ]
+    for secret in forbidden_secrets:
+        assert secret not in raw_wire, f"LEAKED SECRET ON HTTP WIRE: {secret}"
+
+    payload = json.loads(raw_wire)
+    assert payload["repo_name"] == "wasw2123/demo"
+    assert payload["client_masking_report"]["excluded_files"] == [".env"]
+    assert payload["client_masking_report"]["masked_secret_count"] >= 4
+    assert any(ctx["symbol_name"] == "load_orders" for ctx in payload["file_contexts"])
+
+    # Verify backend 2nd-layer sanitize_diff is strictly idempotent on the wire diff
+    second_diff, second_report = sanitize_diff(payload["diff_text"])
+    assert second_diff == payload["diff_text"]
+    assert second_report.masked_secret_count == 0
+
+
+def test_prd_5_1_edge_cases_non_git_empty_diff_excluded_only_and_external_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network_calls = 0
+
+    def _forbid_network(_request: httpx.Request) -> httpx.Response:
+        nonlocal network_calls
+        network_calls += 1
+        return httpx.Response(500)
+
+    _install_mock_client(monkeypatch, httpx.MockTransport(_forbid_network))
+
+    # 1) Outside Git repo: dt commit must print exact PRD message & exit 1 with 0 HTTP calls
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    monkeypatch.chdir(non_git)
+    res_non_git = runner.invoke(
+        cli_main.app,
+        ["commit", "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_non_git.exit_code == 1
+    assert "[ERROR] Git 저장소가 아닙니다." in res_non_git.output
+    assert network_calls == 0
+
+    # 2) dt code on excluded file (.env / uppercase .PEM) blocked locally BEFORE network
+    (non_git / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    (non_git / "tls.PEM").write_text("PRIVATE KEY\n", encoding="utf-8")
+    res_env = runner.invoke(
+        cli_main.app,
+        ["code", ".env", "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_env.exit_code == 1
+    res_pem = runner.invoke(
+        cli_main.app,
+        ["code", "tls.PEM", "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_pem.exit_code == 1
+    assert network_calls == 0
+
+    # 3) dt code <file>:<start>-<end> OUTSIDE Git repo succeeds and masks inline secrets
+    sample_py = non_git / "snippet.py"
+    sample_py.write_text(
+        "line1 = 1\n"
+        'db = "postgresql://u:Line2Secret!@host/db"\n'
+        "def target():\n"
+        "    return 42\n"
+        "line5 = 5\n",
+        encoding="utf-8",
+    )
+    code_bodies: list[str] = []
+    item_id = uuid.uuid4()
+
+    def _code_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/ingest/code"
+        code_bodies.append(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "ingested_item_id": str(item_id),
+                "already_ingested": False,
+                "queue_status": "pending",
+                "priority_score": 100,
+                "skip_reason": None,
+                "extracted_concepts": [],
+                "masking_report": {"masked_secret_count": 0},
+            },
+        )
+
+    _install_mock_client(monkeypatch, httpx.MockTransport(_code_handler))
+    res_code = runner.invoke(
+        cli_main._code_alias_app,
+        [
+            "snippet.py:2-4",
+            "--msg",
+            "코드 확인",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_tok",
+        ],
+    )
+    assert res_code.exit_code == 0, res_code.output
+    assert len(code_bodies) == 1
+    assert "Line2Secret!" not in code_bodies[0]
+    assert "line1 = 1" not in code_bodies[0]
+    assert "def target():" in code_bodies[0]
+
+    # 4) Inside Git repo: empty staged diff exits 0; excluded-only commit exits 1
+    repo = _init_temp_git_repo(tmp_path / "edge_repo")
+    (repo / ".env").write_text("KEY=abc\n", encoding="utf-8")
+    _git(repo, "add", ".env")
+    _git(repo, "commit", "-m", "env only")
+    monkeypatch.chdir(repo)
+
+    _install_mock_client(monkeypatch, httpx.MockTransport(_forbid_network))
+    res_empty_staged = runner.invoke(
+        cli_main.app,
+        ["commit", "--staged", "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_empty_staged.exit_code == 0
+    assert "[INFO] 변경 사항이 없습니다." in res_empty_staged.output
+
+    res_excl_commit = runner.invoke(
+        cli_main._commit_alias_app,
+        ["--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_excl_commit.exit_code == 1
+    assert ".env" in res_excl_commit.output
+    assert network_calls == 0
+
+
+def test_dt_list_status_and_interactive_study_reveal_masking_and_quit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_iso = datetime.now(UTC).isoformat()
+    item_id = uuid.UUID("12345678-1111-2222-3333-444444444444")
+    session_id = uuid.UUID("aaaaaaaa-1111-2222-3333-444444444444")
+    concept_id = uuid.UUID("bbbbbbbb-1111-2222-3333-444444444444")
+    submitted_answers: list[str] = []
+
+    def _turn(
+        idx: int,
+        ttype: str,
+        content: str,
+        *,
+        level: int = 0,
+        rubric: dict[str, object] | None = None,
+        citations: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "id": str(uuid.uuid4()),
+            "concept_id": str(concept_id),
+            "turn_index": idx,
+            "turn_type": ttype,
+            "drilldown_level": level,
+            "content": content,
+            "rubric_result": rubric,
+            "citations": citations or [],
+            "token_usage": None,
+            "created_at": now_iso,
+        }
+
+    def _session_payload(
+        *,
+        status: str,
+        new_turns: list[dict[str, object]],
+        current_question: str | None,
+        concept_status: str,
+    ) -> dict[str, object]:
+        return {
+            "session_id": str(session_id),
+            "ingested_item_id": str(item_id),
+            "status": status,
+            "resumed": False,
+            "current_concept_index": 1 if status == "completed" else 0,
+            "total_concepts": 1,
+            "target_concepts": [
+                {
+                    "concept_id": str(concept_id),
+                    "slug": "http-cors-vs-csrf-preflight",
+                    "domain": "http-security",
+                    "name": "CORS와 CSRF 구분",
+                    "current_status": concept_status,
+                }
+            ],
+            "current_question": current_question,
+            "new_turns": new_turns,
+            "turns": new_turns,
+            "started_at": now_iso,
+            "completed_at": now_iso if status == "completed" else None,
+        }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/queue":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": str(item_id),
+                            "source_type": "cli_commit",
+                            "repo_name": "wasw2123/03-deep_teaching",
+                            "commit_sha": "abc1234",
+                            "commit_message": "cors check",
+                            "user_note": "CORS 설정 확인",
+                            "queue_status": "pending",
+                            "priority_score": 100,
+                            "skip_reason": None,
+                            "extracted_concepts": [
+                                {
+                                    "concept_id": str(concept_id),
+                                    "slug": "http-cors-vs-csrf-preflight",
+                                    "name": "CORS와 CSRF 구분",
+                                    "domain": "http-security",
+                                    "mastery_status": "fail",
+                                    "regression_detected": False,
+                                }
+                            ],
+                            "masking_report": {},
+                            "created_at": now_iso,
+                        }
+                    ],
+                    "pending_count": 1,
+                    "skipped_count": 2,
+                    "skipped_by_reason": {"docs_or_config_only": 2},
+                },
+            )
+        if request.url.path == "/api/v1/mastery":
+            return httpx.Response(
+                200,
+                json={
+                    "total_concepts": 1,
+                    "pass_count": 0,
+                    "partial_count": 0,
+                    "fail_count": 1,
+                    "unknown_count": 0,
+                    "regression_alert_count": 1,
+                    "review_due_count": 1,
+                    "domains": [
+                        {
+                            "domain": "http-security",
+                            "total": 1,
+                            "pass_count": 0,
+                            "partial_count": 0,
+                            "fail_count": 1,
+                            "unknown_count": 0,
+                            "regression_count": 1,
+                            "review_due_count": 1,
+                        }
+                    ],
+                    "weak_concepts": [
+                        {
+                            "concept_id": str(concept_id),
+                            "slug": "http-cors-vs-csrf-preflight",
+                            "domain": "http-security",
+                            "name": "CORS와 CSRF 구분",
+                            "summary": "요약",
+                            "status": "fail",
+                            "pass_streak": 0,
+                            "regression_flagged": True,
+                            "review_due": True,
+                            "last_note": "Preflight 설명 필요",
+                            "recent_feedback_count": 2,
+                        }
+                    ],
+                    "alerts": [],
+                    "concepts": [],
+                },
+            )
+        if request.url.path == "/api/v1/sessions" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json=_session_payload(
+                    status="active",
+                    new_turns=[
+                        _turn(0, "brief_explain", "CORS는 응답 읽기 차단 정책입니다."),
+                        _turn(1, "question", "단순 form POST가 서버에 도달하는지 설명하세요."),
+                    ],
+                    current_question="단순 form POST가 서버에 도달하는지 설명하세요.",
+                    concept_status="fail",
+                ),
+            )
+        if request.url.path == f"/api/v1/sessions/{session_id}/reveal":
+            return httpx.Response(
+                200,
+                json=_session_payload(
+                    status="active",
+                    new_turns=[
+                        _turn(2, "deep_explain_code", "1차 코드 맥락 상세 해설입니다.", level=1),
+                        _turn(3, "question", "보완 질문입니다.", level=1),
+                    ],
+                    current_question="보완 질문입니다.",
+                    concept_status="fail",
+                ),
+            )
+        if request.url.path == f"/api/v1/sessions/{session_id}/answer":
+            body = json.loads(request.content.decode("utf-8"))
+            submitted_answers.append(body["answer"])
+            return httpx.Response(
+                200,
+                json=_session_payload(
+                    status="completed",
+                    new_turns=[
+                        _turn(
+                            4,
+                            "grade_feedback",
+                            "정확히 이해했습니다.",
+                            level=1,
+                            rubric={
+                                "grade": "pass",
+                                "matched_points": ["단순 form POST 도달"],
+                                "missing_points": [],
+                                "misconceptions": [],
+                                "citations_unverified": False,
+                            },
+                            citations=[
+                                {
+                                    "chunk_id": "11111111-1111-1111-1111-111111111111",
+                                    "source_name": "MDN Web Docs",
+                                    "section_title": "CORS and CSRF",
+                                    "source_url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS",
+                                }
+                            ],
+                        )
+                    ],
+                    current_question=None,
+                    concept_status="pass",
+                ),
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    _install_mock_client(monkeypatch, httpx.MockTransport(_handler))
+
+    # 1) dt list
+    res_list = runner.invoke(
+        cli_main.app,
+        ["list", "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_list.exit_code == 0, res_list.output
+    assert "12345678" in res_list.output
+    assert "docs_or_config_only=2" in res_list.output
+
+    # 2) dt status
+    res_status = runner.invoke(
+        cli_main.app,
+        ["status", "--api-url", "http://test", "--token", "dt_live_tok"],
+        env={"COLUMNS": "120"},
+    )
+    assert res_status.exit_code == 0, res_status.output
+    assert "http-security" in res_status.output
+    assert "http-cors-vs-csrf-preflight" in res_status.output
+
+    # 3) dt study using short 8-char prefix -> /reveal -> answer with secret (pre-masked!) -> pass
+    inputs = iter(
+        [
+            "/reveal",
+            "단순 form POST는 도달합니다 postgresql://admin:AnsSecret55@prod/db",
+        ]
+    )
+    monkeypatch.setattr(cli_main, "_prompt_fn", lambda _msg: next(inputs))
+
+    res_study = runner.invoke(
+        cli_main.app,
+        ["study", "12345678", "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_study.exit_code == 0, res_study.output
+    assert len(submitted_answers) == 1
+    assert "AnsSecret55" not in submitted_answers[0]
+    assert "[REDACTED]" in submitted_answers[0]
+    assert "MDN Web Docs" in res_study.output
+    assert "학습 완료" in res_study.output
+
+    # 4) Ctrl+C during study loop exits cleanly with resume hint
+    def _raise_interrupt(_msg: str) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_main, "_prompt_fn", _raise_interrupt)
+    res_interrupt = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_interrupt.exit_code == 0
+    assert f"dt study {item_id}" in res_interrupt.output

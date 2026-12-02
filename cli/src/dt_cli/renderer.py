@@ -214,14 +214,14 @@ def render_mastery_status(console: Console, overview: MasteryOverview) -> None:
     console.print(Panel(header, title="이해도 현황 요약", border_style="cyan"))
 
     dom_table = Table(title="도메인별 이해도 분포")
-    dom_table.add_column("도메인", style="cyan")
+    dom_table.add_column("도메인", style="cyan", no_wrap=True)
     dom_table.add_column("전체", justify="right")
-    dom_table.add_column("○ pass", justify="right", style="green")
-    dom_table.add_column("△ partial", justify="right", style="yellow")
-    dom_table.add_column("× fail", justify="right", style="red")
-    dom_table.add_column("? unknown", justify="right", style="dim")
+    dom_table.add_column("○", justify="right", style="green")
+    dom_table.add_column("△", justify="right", style="yellow")
+    dom_table.add_column("×", justify="right", style="red")
+    dom_table.add_column("?", justify="right", style="dim")
     dom_table.add_column("재발", justify="right")
-    dom_table.add_column("복습도래", justify="right")
+    dom_table.add_column("복습", justify="right")
     for d in overview.domains:
         dom_table.add_row(
             escape(d.domain),
@@ -258,9 +258,9 @@ def render_mastery_status(console: Console, overview: MasteryOverview) -> None:
     if overview.weak_concepts:
         weak_table = Table(title="취약 개념 (fail / partial)")
         weak_table.add_column("도메인", style="cyan")
-        weak_table.add_column("슬러그", style="bold")
-        weak_table.add_column("상태")
-        weak_table.add_column("채점 횟수", justify="right")
+        weak_table.add_column("슬러그", style="bold", overflow="fold")
+        weak_table.add_column("상태", no_wrap=True)
+        weak_table.add_column("채점", justify="right")
         weak_table.add_column("최근 메모")
         for c in overview.weak_concepts[:15]:
             note = c.last_note or "-"

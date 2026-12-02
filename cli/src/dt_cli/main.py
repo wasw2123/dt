@@ -119,8 +119,8 @@ def run_study_loop(
             raw_input = ask("\n답변 입력 (/reveal: 해설 보기, /quit: 일시 중단) > ")
         except (KeyboardInterrupt, EOFError):
             console.print(
-                f"\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. "
-                f"'dt study {ingested_item_id}'로 이어서 진행할 수 있습니다.[/yellow]"
+                f"\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. 아래 명령으로 재개하세요:\n"
+                f"  dt study {ingested_item_id}[/yellow]"
             )
             return state
 
@@ -134,8 +134,8 @@ def run_study_loop(
         lowered = cleaned.lower()
         if lowered in ("/quit", "/exit", "quit", "exit"):
             console.print(
-                f"[yellow][INFO] 세션이 체크포인트에 저장되었습니다. "
-                f"'dt study {ingested_item_id}'로 이어서 진행할 수 있습니다.[/yellow]"
+                f"[yellow][INFO] 세션이 체크포인트에 저장되었습니다. 아래 명령으로 재개하세요:\n"
+                f"  dt study {ingested_item_id}[/yellow]"
             )
             return state
 
