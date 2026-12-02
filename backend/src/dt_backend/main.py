@@ -18,6 +18,7 @@ from dt_backend.api.v1 import ingest as ingest_router
 from dt_backend.api.v1 import mastery as mastery_router
 from dt_backend.api.v1 import queue as queue_router
 from dt_backend.api.v1 import sessions as sessions_router
+from dt_backend.api.v1 import webhooks as webhooks_router
 from dt_backend.core.auth import get_current_user
 from dt_backend.core.config import Settings, get_settings
 from dt_backend.core.database import build_engine, build_session_factory, get_db_session
@@ -28,6 +29,7 @@ from dt_backend.services.embedding_client import EmbeddingClient, build_embeddin
 from dt_backend.services.llm_client import LLMClient, build_llm_client
 from dt_backend.services.rag_retriever import HybridRagRetriever
 from dt_backend.services.session_service import to_psycopg_dsn
+from dt_backend.worker.tasks import CeleryWebhookDispatcher, WebhookTaskDispatcher
 
 
 class HealthResponse(BaseModel):
@@ -52,6 +54,7 @@ def create_app(
     llm_client: LLMClient | None = None,
     embedding_client: EmbeddingClient | None = None,
     checkpointer: BaseCheckpointSaver[str] | None = None,
+    webhook_dispatcher: WebhookTaskDispatcher | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     owns_engine = engine is None
@@ -118,6 +121,7 @@ def create_app(
         app.state.session_factory = session_factory
         app.state.llm_client = resolved_llm
         app.state.embedding_client = resolved_embedder
+        app.state.webhook_dispatcher = webhook_dispatcher or CeleryWebhookDispatcher()
         app.state.study_graph = compile_study_graph(
             llm=resolved_llm,
             doc_fetcher=doc_fetcher,
@@ -184,6 +188,7 @@ def create_app(
     app.include_router(queue_router.router, prefix="/api/v1")
     app.include_router(sessions_router.router, prefix="/api/v1")
     app.include_router(mastery_router.router, prefix="/api/v1")
+    app.include_router(webhooks_router.router)
 
     return app
 
