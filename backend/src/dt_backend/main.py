@@ -1,10 +1,12 @@
-"""FastAPI application factory, security headers middleware, and Phase 1 endpoints."""
+"""FastAPI application factory, CORS & security headers middleware, and Phase 1+2 endpoints."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
@@ -14,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from dt_backend.api.v1 import auth as auth_router
 from dt_backend.api.v1 import ingest as ingest_router
 from dt_backend.api.v1 import mastery as mastery_router
 from dt_backend.api.v1 import queue as queue_router
@@ -26,8 +29,10 @@ from dt_backend.graph.state import CitationDocDict, ConceptTargetDict
 from dt_backend.graph.workflow import compile_study_graph
 from dt_backend.models.user import User
 from dt_backend.services.embedding_client import EmbeddingClient, build_embedding_client
+from dt_backend.services.github_webhook import GitHubCommitFetcher, HttpxGitHubCommitFetcher
 from dt_backend.services.llm_client import LLMClient, build_llm_client
 from dt_backend.services.rag_retriever import HybridRagRetriever
+from dt_backend.services.rate_limiter import DemoRateLimiter, RedisSlidingWindowRateLimiter
 from dt_backend.services.session_service import to_psycopg_dsn
 from dt_backend.worker.tasks import CeleryWebhookDispatcher, WebhookTaskDispatcher
 
@@ -45,6 +50,7 @@ class CurrentUserResponse(BaseModel):
     auth_provider: str
     external_sub: str | None
     is_demo: bool
+    expires_at: datetime | None = None
 
 
 def create_app(
@@ -55,9 +61,12 @@ def create_app(
     embedding_client: EmbeddingClient | None = None,
     checkpointer: BaseCheckpointSaver[str] | None = None,
     webhook_dispatcher: WebhookTaskDispatcher | None = None,
+    rate_limiter: DemoRateLimiter | None = None,
+    github_fetcher: GitHubCommitFetcher | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     owns_engine = engine is None
+    owns_rate_limiter = rate_limiter is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -65,6 +74,12 @@ def create_app(
         session_factory = build_session_factory(app_engine)
         resolved_llm = llm_client or build_llm_client(resolved_settings)
         resolved_embedder = embedding_client or build_embedding_client(resolved_settings)
+        resolved_limiter: DemoRateLimiter = rate_limiter or RedisSlidingWindowRateLimiter(
+            resolved_settings.redis_url
+        )
+        resolved_gh_fetcher: GitHubCommitFetcher = github_fetcher or HttpxGitHubCommitFetcher(
+            api_token=resolved_settings.github_api_token
+        )
         rag_retriever = HybridRagRetriever()
 
         checkpoint_pool: AsyncConnectionPool | None = None
@@ -122,6 +137,8 @@ def create_app(
         app.state.llm_client = resolved_llm
         app.state.embedding_client = resolved_embedder
         app.state.webhook_dispatcher = webhook_dispatcher or CeleryWebhookDispatcher()
+        app.state.rate_limiter = resolved_limiter
+        app.state.github_fetcher = resolved_gh_fetcher
         app.state.study_graph = compile_study_graph(
             llm=resolved_llm,
             doc_fetcher=doc_fetcher,
@@ -130,6 +147,8 @@ def create_app(
         try:
             yield
         finally:
+            if owns_rate_limiter:
+                await resolved_limiter.close()
             if checkpoint_pool is not None:
                 await checkpoint_pool.close()
             if owns_engine:
@@ -137,8 +156,16 @@ def create_app(
 
     app = FastAPI(
         title="03-deep_teaching API",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved_settings.parsed_cors_origins(),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     @app.middleware("http")
@@ -182,8 +209,10 @@ def create_app(
             auth_provider=current_user.auth_provider,
             external_sub=current_user.external_sub,
             is_demo=current_user.is_demo,
+            expires_at=current_user.expires_at,
         )
 
+    app.include_router(auth_router.router, prefix="/api/v1")
     app.include_router(ingest_router.router, prefix="/api/v1")
     app.include_router(queue_router.router, prefix="/api/v1")
     app.include_router(sessions_router.router, prefix="/api/v1")
