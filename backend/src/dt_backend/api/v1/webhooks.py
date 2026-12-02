@@ -78,7 +78,7 @@ async def receive_github_webhook(
         logger.warning(
             "github_webhook_invalid_signature",
             delivery_id=x_github_delivery,
-            event=x_github_event,
+            github_event=x_github_event,
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
