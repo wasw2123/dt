@@ -1,7 +1,12 @@
 """Unit tests for dt_shared.diff_parser (Unified Diff parsing, truncated hunks, Python AST)."""
 
-from dt_shared.diff_parser import extract_file_contexts, parse_unified_diff
+from dt_shared.diff_parser import (
+    extract_file_contexts,
+    parse_unified_diff,
+    select_file_contexts_round_robin,
+)
 from dt_shared.sanitizer import SanitizePolicy, sanitize_diff
+from dt_shared.schemas import FileContextSnippet
 
 
 def test_parse_unified_diff_extracts_line_numbers_counts_and_docs_flag() -> None:
@@ -208,3 +213,68 @@ def test_extract_file_contexts_falls_back_to_window_on_invalid_python_syntax_and
     assert nested_snippets[0].symbol_name == "outer.inner"
     assert nested_snippets[0].start_line == 3
     assert nested_snippets[0].end_line == 4
+
+
+def test_parse_unified_diff_handles_multi_file_fair_share_truncation_markers() -> None:
+    file_a_body = "\n".join(f"+    a_{i} = {i}" for i in range(40))
+    file_b_body = "\n".join(f"+    b_{i} = {i}" for i in range(40))
+    raw_diff = (
+        "diff --git a/src/alpha.py b/src/alpha.py\n"
+        "--- a/src/alpha.py\n"
+        "+++ b/src/alpha.py\n"
+        "@@ -1,0 +1,40 @@\n"
+        f"{file_a_body}\n"
+        "diff --git a/src/beta.py b/src/beta.py\n"
+        "--- a/src/beta.py\n"
+        "+++ b/src/beta.py\n"
+        "@@ -1,0 +1,40 @@\n"
+        f"{file_b_body}\n"
+    )
+    sanitized, report = sanitize_diff(raw_diff, policy=SanitizePolicy(max_files=5, max_lines=30))
+    assert report.truncated_lines is True
+    assert set(report.truncated_files) == {"src/alpha.py", "src/beta.py"}
+
+    parsed = parse_unified_diff(sanitized)
+    assert [f.file_path for f in parsed.files] == ["src/alpha.py", "src/beta.py"]
+    # Each file gets 15 lines total: 4 headers + 10 added lines + 1 truncation marker
+    assert parsed.files[0].added_line_count == 10
+    assert parsed.files[0].added_line_numbers == list(range(1, 11))
+    assert parsed.files[1].added_line_count == 10
+    assert parsed.files[1].added_line_numbers == list(range(1, 11))
+
+
+def test_select_file_contexts_round_robin_prevents_early_file_starvation() -> None:
+    contexts = [
+        *[
+            FileContextSnippet(
+                file_path="src/big.py",
+                language="python",
+                symbol_name=f"big_fn_{i}",
+                start_line=i + 1,
+                end_line=i + 2,
+                content=f"def big_fn_{i}(): pass",
+            )
+            for i in range(10)
+        ],
+        FileContextSnippet(
+            file_path="src/second.py",
+            language="python",
+            symbol_name="second_fn",
+            start_line=1,
+            end_line=2,
+            content="def second_fn(): pass",
+        ),
+        FileContextSnippet(
+            file_path="src/third.py",
+            language="python",
+            symbol_name="third_fn",
+            start_line=1,
+            end_line=2,
+            content="def third_fn(): pass",
+        ),
+    ]
+
+    picked = select_file_contexts_round_robin(contexts, 4)
+    assert len(picked) == 4
+    picked_paths = [c.file_path for c in picked]
+    assert picked_paths == ["src/big.py", "src/second.py", "src/third.py", "src/big.py"]

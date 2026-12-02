@@ -28,12 +28,16 @@ from dt_backend.models import (
     User,
     UserConceptMastery,
 )
+from dt_backend.services.context_scoper import (
+    MAX_DIFF_CONTEXT_CHARS,
+    build_concept_scoped_context,
+    build_fair_diff_context,
+)
 from dt_backend.services.mastery_service import apply_mastery_outcome
 from dt_shared.sanitizer import mask_secrets_in_text
 
 StudyCompiledGraph = CompiledStateGraph[StudyState, None, StudyState, StudyState]
 
-MAX_DIFF_CONTEXT_CHARS = 12_000
 MAX_SESSION_CONCEPTS = 3
 
 
@@ -108,20 +112,11 @@ def _normalize_mastery_status(raw: str | None) -> MasteryStatusLiteral:
 
 
 def _build_diff_context(item: IngestedItem) -> str:
-    parts: list[str] = []
-    if item.sanitized_diff:
-        parts.append(item.sanitized_diff)
-    for ctx in item.file_contexts or []:
-        file_path = str(ctx.get("file_path") or "")
-        symbol = str(ctx.get("symbol_name") or "")
-        content = str(ctx.get("content") or "")
-        if content:
-            header = f"# File: {file_path}" + (f" ({symbol})" if symbol else "")
-            parts.append(f"{header}\n{content}")
-    combined = "\n\n".join(parts)
-    if len(combined) > MAX_DIFF_CONTEXT_CHARS:
-        return combined[:MAX_DIFF_CONTEXT_CHARS] + "\n...[truncated]"
-    return combined
+    return build_fair_diff_context(
+        item.sanitized_diff or "",
+        item.file_contexts or [],
+        max_chars=MAX_DIFF_CONTEXT_CHARS,
+    )
 
 
 def _turn_to_response(turn: StudyTurn) -> StudyTurnResponse:
@@ -509,19 +504,29 @@ class StudySessionService:
                 for slug in (c.prerequisites or [])
                 if slug in prereq_by_slug
             ]
-            targets.append(
-                ConceptTargetDict(
-                    concept_id=str(c.id),
-                    slug=c.slug,
-                    domain=c.domain,
-                    name=c.name,
-                    summary=c.summary,
-                    prerequisites=list(c.prerequisites or []),
-                    prerequisite_summaries=prereq_summaries,
-                    initial_status=_normalize_mastery_status(m.status if m else None),
-                    code_evidence=evidence_by_cid.get(cid, ""),
-                )
+            evidence = evidence_by_cid.get(cid, "")
+            target_entry: ConceptTargetDict = {
+                "concept_id": str(c.id),
+                "slug": c.slug,
+                "domain": c.domain,
+                "name": c.name,
+                "summary": c.summary,
+                "prerequisites": list(c.prerequisites or []),
+                "prerequisite_summaries": prereq_summaries,
+                "initial_status": _normalize_mastery_status(m.status if m else None),
+                "code_evidence": evidence,
+            }
+            scoped_ctx = build_concept_scoped_context(
+                item.sanitized_diff or "",
+                item.file_contexts or [],
+                concept_name=c.name,
+                concept_slug=c.slug,
+                concept_summary=c.summary,
+                code_evidence=evidence,
             )
+            if scoped_ctx:
+                target_entry["scoped_diff_context"] = scoped_ctx
+            targets.append(target_entry)
         return targets
 
     async def _persist_pending_turns(

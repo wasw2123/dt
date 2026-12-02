@@ -8,6 +8,9 @@ interface DiffViewerProps {
 }
 
 function classifyDiffLine(line: string): string {
+  if (line.startsWith("# ... [dt: truncated ")) {
+    return "bg-amber-950/70 italic text-amber-300";
+  }
   if (line.startsWith("diff --git ") || line.startsWith("+++ ") || line.startsWith("--- ")) {
     return "bg-slate-800/90 font-semibold text-slate-200";
   }
@@ -67,6 +70,29 @@ export function DiffViewer({ item }: DiffViewerProps) {
         {item.masking_report.excluded_files.length > 0 && (
           <p className="mt-1.5 text-[11px] text-slate-500">
             제외 파일: <span className="font-mono">{item.masking_report.excluded_files.join(", ")}</span>
+          </p>
+        )}
+
+        {item.masking_report.truncated_lines && (
+          <p className="mt-1.5 rounded border border-amber-200 bg-amber-50/80 px-2.5 py-1 text-[11px] text-amber-900">
+            줄 수 상한({item.masking_report.max_lines_limit ?? 1000}줄)으로 파일별 균등 절단됨
+            {item.masking_report.truncated_files && item.masking_report.truncated_files.length > 0 && (
+              <>
+                {" · 부분 절단: "}
+                <span className="font-mono">
+                  {item.masking_report.truncated_files.join(", ")}
+                </span>
+              </>
+            )}
+            {item.masking_report.dropped_by_line_limit &&
+              item.masking_report.dropped_by_line_limit.length > 0 && (
+                <>
+                  {" · 미포함: "}
+                  <span className="font-mono">
+                    {item.masking_report.dropped_by_line_limit.join(", ")}
+                  </span>
+                </>
+              )}
           </p>
         )}
       </div>

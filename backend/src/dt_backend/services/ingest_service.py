@@ -20,12 +20,16 @@ from dt_backend.services.embedding_client import EmbeddingClient
 from dt_backend.services.llm_client import LLMClient
 from dt_shared.diff_parser import parse_unified_diff
 from dt_shared.sanitizer import (
+    SanitizePolicy,
+    detect_truncated_files_in_diff,
     is_excluded_path,
     mask_secrets_in_text,
     sanitize_code_text,
     sanitize_diff,
 )
 from dt_shared.schemas import (
+    DEFAULT_MAX_DIFF_LINES,
+    SERVER_MAX_DIFF_LINES,
     CodeIngestRequest,
     CommitIngestRequest,
     ExtractedConceptBrief,
@@ -186,13 +190,35 @@ class IngestService:
                 return _to_ingest_response(existing, already_ingested=True)
 
         # 2. Mandatory 2nd-layer backend sanitization
+        # Allow CLI --max-lines up to SERVER_MAX_DIFF_LINES (2000) while enforcing default
+        # DEFAULT_MAX_DIFF_LINES (1000) on webhook/web_input to bound server workload.
+        effective_max_lines = (
+            SERVER_MAX_DIFF_LINES
+            if source_type in ("cli_commit", "cli_code")
+            else DEFAULT_MAX_DIFF_LINES
+        )
+        server_policy = SanitizePolicy(max_lines=effective_max_lines)
         if is_raw_code_only:
             sanitized_text, masking_report = sanitize_code_text(
                 raw_text,
                 file_path=target_file_path,
+                policy=server_policy,
             )
         else:
-            sanitized_text, masking_report = sanitize_diff(raw_text)
+            sanitized_text, masking_report = sanitize_diff(raw_text, policy=server_policy)
+
+        # Preserve factual per-file truncation markers already embedded during CLI 1st-layer pass
+        marker_truncated_files = detect_truncated_files_in_diff(sanitized_text)
+        if marker_truncated_files:
+            merged_truncated = list(
+                dict.fromkeys([*masking_report.truncated_files, *marker_truncated_files])
+            )
+            masking_report = masking_report.model_copy(
+                update={
+                    "truncated_lines": True,
+                    "truncated_files": merged_truncated,
+                }
+            )
 
         sanitized_contexts, extra_ctx_masked = _sanitize_file_contexts(file_contexts)
         if extra_ctx_masked > 0:

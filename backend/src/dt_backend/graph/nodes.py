@@ -130,6 +130,15 @@ def _current_concept(state: StudyState) -> ConceptTargetDict:
     return state["target_concepts"][state["concept_idx"]]
 
 
+def _concept_diff_context(state: StudyState) -> str:
+    """Return concept-scoped diff context when available, else fallback to session diff_context."""
+    concept = _current_concept(state)
+    scoped = concept.get("scoped_diff_context")
+    if scoped:
+        return scoped
+    return state["diff_context"]
+
+
 def build_graph_nodes(
     *,
     llm: LLMClient,
@@ -139,7 +148,7 @@ def build_graph_nodes(
 
     async def load_concept_and_rag(state: StudyState) -> dict[str, object]:
         concept = _current_concept(state)
-        docs = await doc_fetcher(concept, state["diff_context"], state["user_note"])
+        docs = await doc_fetcher(concept, _concept_diff_context(state), state["user_note"])
         return {
             "drilldown_level": 0,
             "retrieved_docs": docs,
@@ -159,7 +168,7 @@ def build_graph_nodes(
             {
                 "user_note": state["user_note"] or "",
                 "code_evidence": concept["code_evidence"],
-                "diff_context": state["diff_context"],
+                "diff_context": _concept_diff_context(state),
             },
         )
         resp = await llm.complete(
@@ -201,7 +210,7 @@ def build_graph_nodes(
         untrusted: dict[str, str] = {
             "user_note": state["user_note"] or "",
             "code_evidence": concept["code_evidence"],
-            "diff_context": state["diff_context"],
+            "diff_context": _concept_diff_context(state),
         }
         if state["last_rubric"]:
             missing = state["last_rubric"].get("missing_points") or []
@@ -289,7 +298,7 @@ def build_graph_nodes(
             f"[공식 문서 근거 — cited_chunk_ids는 아래 chunk_id 중에서만 선택]\n{docs_text}",
             {
                 "user_answer": state["last_user_answer"] or "",
-                "diff_context": state["diff_context"],
+                "diff_context": _concept_diff_context(state),
             },
         )
         rubric, resp = await llm.complete_structured(
@@ -364,7 +373,7 @@ def build_graph_nodes(
                     f"오개념: {rubric_info.get('misconceptions', [])}"
                 ),
                 "code_evidence": concept["code_evidence"],
-                "diff_context": state["diff_context"],
+                "diff_context": _concept_diff_context(state),
             },
         )
         resp = await llm.complete(
@@ -405,7 +414,7 @@ def build_graph_nodes(
                     f"누락: {rubric_info.get('missing_points', [])}\n"
                     f"오개념: {rubric_info.get('misconceptions', [])}"
                 ),
-                "diff_context": state["diff_context"],
+                "diff_context": _concept_diff_context(state),
             },
         )
         resp = await llm.complete(

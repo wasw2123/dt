@@ -10,6 +10,10 @@ MAX_CONTEXT_SNIPPETS = 20
 MAX_SNIPPET_CHARS = 30_000
 MAX_NOTE_CHARS = 1_000
 MAX_COMMIT_MSG_CHARS = 2_000
+DEFAULT_MAX_DIFF_FILES = 10
+DEFAULT_MAX_DIFF_LINES = 1_000
+SERVER_MAX_DIFF_LINES = 2_000
+MIN_DIFF_LINES_LIMIT = 50
 
 
 class MaskingReport(BaseModel):
@@ -17,8 +21,11 @@ class MaskingReport(BaseModel):
     kept_file_count: int = 0
     excluded_files: list[str] = Field(default_factory=list)
     dropped_by_file_limit: list[str] = Field(default_factory=list)
+    dropped_by_line_limit: list[str] = Field(default_factory=list)
+    truncated_files: list[str] = Field(default_factory=list)
     original_line_count: int = 0
     final_line_count: int = 0
+    max_lines_limit: int = DEFAULT_MAX_DIFF_LINES
     truncated_lines: bool = False
     masked_secret_count: int = 0
 

@@ -4,7 +4,17 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from dt_shared.schemas import MaskingReport
+from dt_shared.schemas import (
+    DEFAULT_MAX_DIFF_FILES,
+    DEFAULT_MAX_DIFF_LINES,
+    MaskingReport,
+)
+
+TRUNCATION_MARKER_PREFIX = "# ... [dt: truncated "
+_TRUNCATION_MARKER_RE = re.compile(
+    r"^# \.\.\. \[dt: truncated (\d+) lines in (.+)\]$"
+)
+MIN_LINES_PER_INCLUDED_FILE = 6
 
 EXCLUDED_EXACT_NAMES = frozenset(
     {
@@ -125,8 +135,8 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 @dataclass(frozen=True)
 class SanitizePolicy:
-    max_files: int = 10
-    max_lines: int = 300
+    max_files: int = DEFAULT_MAX_DIFF_FILES
+    max_lines: int = DEFAULT_MAX_DIFF_LINES
     mask_secrets: bool = True
 
 
@@ -248,14 +258,79 @@ def _split_diff_blocks(diff_text: str) -> tuple[list[str], list[_DiffFileBlock]]
     return preamble, blocks
 
 
+def detect_truncated_files_in_diff(diff_text: str) -> list[str]:
+    """Return file paths that carry a dt per-file truncation marker line."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in diff_text.splitlines():
+        match = _TRUNCATION_MARKER_RE.match(line)
+        if match:
+            path = match.group(2).strip()
+            if path and path not in seen:
+                seen.add(path)
+                found.append(path)
+    return found
+
+
+def _allocate_tier_fair_share(
+    tier_blocks: list[_DiffFileBlock],
+    budget: int,
+    *,
+    allow_under_minimum: bool,
+) -> dict[int, int]:
+    """Allocate line budget fairly across blocks in the same tier (water-filling)."""
+    if budget <= 0 or not tier_blocks:
+        return {}
+
+    total_demand = sum(len(b.lines) for b in tier_blocks)
+    if total_demand <= budget:
+        return {b.index: len(b.lines) for b in tier_blocks}
+
+    if budget < MIN_LINES_PER_INCLUDED_FILE:
+        if not allow_under_minimum:
+            return {}
+        first = tier_blocks[0]
+        return {first.index: min(len(first.lines), budget)}
+
+    max_includable = max(1, budget // MIN_LINES_PER_INCLUDED_FILE)
+    eligible = tier_blocks[:max_includable]
+
+    allocations: dict[int, int] = {}
+    remaining = budget
+    pending = list(eligible)
+
+    while pending:
+        quota = remaining // len(pending)
+        if quota <= 0:
+            break
+        satisfied = [b for b in pending if len(b.lines) <= quota]
+        if not satisfied:
+            break
+        for b in satisfied:
+            allocations[b.index] = len(b.lines)
+            remaining -= len(b.lines)
+        satisfied_ids = {b.index for b in satisfied}
+        pending = [b for b in pending if b.index not in satisfied_ids]
+
+    if pending and remaining > 0:
+        base = remaining // len(pending)
+        extra = remaining % len(pending)
+        for pos, b in enumerate(pending):
+            grant = base + (1 if pos < extra else 0)
+            if grant > 0:
+                allocations[b.index] = min(len(b.lines), grant)
+
+    return allocations
+
+
 def sanitize_diff(
     diff_text: str,
     policy: SanitizePolicy | None = None,
 ) -> tuple[str, MaskingReport]:
-    """Filter excluded files, prioritize core source files, cap size, and mask secrets."""
+    """Filter excluded files, allocate tiered fair-share line budgets, and mask secrets."""
     active_policy = policy or SanitizePolicy()
     if not diff_text.strip():
-        return "", MaskingReport()
+        return "", MaskingReport(max_lines_limit=active_policy.max_lines)
 
     all_lines = diff_text.splitlines()
     preamble, blocks = _split_diff_blocks(diff_text)
@@ -273,6 +348,7 @@ def sanitize_diff(
             kept_file_count=1,
             original_line_count=len(all_lines),
             final_line_count=len(kept_lines),
+            max_lines_limit=active_policy.max_lines,
             truncated_lines=truncated,
             masked_secret_count=masked_count,
         )
@@ -294,15 +370,56 @@ def sanitize_diff(
     dropped_blocks = prioritized[active_policy.max_files :]
     dropped_by_limit = [b.file_path for b in sorted(dropped_blocks, key=lambda b: b.index)]
 
-    combined_lines: list[str] = []
+    kept_preamble: list[str] = []
     if preamble and selected_blocks:
-        combined_lines.extend(preamble)
-    for block in selected_blocks:
-        combined_lines.extend(block.lines)
+        max_preamble = max(0, min(len(preamble), active_policy.max_lines // 10))
+        kept_preamble = preamble[:max_preamble]
 
-    truncated_lines = len(combined_lines) > active_policy.max_lines
-    if truncated_lines:
-        combined_lines = combined_lines[: active_policy.max_lines]
+    total_selected_lines = len(kept_preamble) + sum(len(b.lines) for b in selected_blocks)
+    truncated_lines = total_selected_lines > active_policy.max_lines
+
+    allocations: dict[int, int] = {}
+    if not truncated_lines:
+        allocations = {b.index: len(b.lines) for b in selected_blocks}
+    else:
+        remaining = max(0, active_policy.max_lines - len(kept_preamble))
+        for tier in (1, 2, 3):
+            tier_blocks = [b for b in selected_blocks if file_priority_tier(b.file_path) == tier]
+            if not tier_blocks:
+                continue
+            tier_alloc = _allocate_tier_fair_share(
+                tier_blocks,
+                remaining,
+                allow_under_minimum=(not allocations),
+            )
+            allocations.update(tier_alloc)
+            remaining -= sum(tier_alloc.values())
+            if remaining <= 0:
+                break
+
+    combined_lines: list[str] = list(kept_preamble)
+    truncated_files: list[str] = []
+    dropped_by_line_limit: list[str] = []
+    kept_file_count = 0
+
+    for block in selected_blocks:
+        granted = allocations.get(block.index, 0)
+        if granted <= 0:
+            dropped_by_line_limit.append(block.file_path)
+            continue
+        kept_file_count += 1
+        if granted >= len(block.lines):
+            combined_lines.extend(block.lines)
+        elif granted >= 2:
+            omitted = len(block.lines) - (granted - 1)
+            combined_lines.extend(block.lines[: granted - 1])
+            combined_lines.append(
+                f"{TRUNCATION_MARKER_PREFIX}{omitted} lines in {block.file_path}]"
+            )
+            truncated_files.append(block.file_path)
+        else:
+            combined_lines.extend(block.lines[:granted])
+            truncated_files.append(block.file_path)
 
     sanitized_text = "\n".join(combined_lines)
     masked_count = 0
@@ -311,11 +428,14 @@ def sanitize_diff(
 
     report = MaskingReport(
         original_file_count=len(blocks),
-        kept_file_count=len(selected_blocks),
+        kept_file_count=kept_file_count,
         excluded_files=excluded_files,
         dropped_by_file_limit=dropped_by_limit,
+        dropped_by_line_limit=dropped_by_line_limit,
+        truncated_files=truncated_files,
         original_line_count=len(all_lines),
         final_line_count=len(combined_lines),
+        max_lines_limit=active_policy.max_lines,
         truncated_lines=truncated_lines,
         masked_secret_count=masked_count,
     )
@@ -340,10 +460,11 @@ def sanitize_code_text(
             excluded_files=[norm],
             original_line_count=len(lines),
             final_line_count=0,
+            max_lines_limit=active_policy.max_lines,
         )
 
     if not code_text.strip():
-        return "", MaskingReport()
+        return "", MaskingReport(max_lines_limit=active_policy.max_lines)
 
     truncated = len(lines) > active_policy.max_lines
     kept = lines[: active_policy.max_lines]
@@ -352,11 +473,14 @@ def sanitize_code_text(
     if active_policy.mask_secrets:
         joined, masked_count = mask_secrets_in_text(joined)
 
+    truncated_files = [_normalize_rel_path(file_path)] if (truncated and file_path) else []
     return joined, MaskingReport(
         original_file_count=1,
         kept_file_count=1,
+        truncated_files=truncated_files,
         original_line_count=len(lines),
         final_line_count=len(kept),
+        max_lines_limit=active_policy.max_lines,
         truncated_lines=truncated,
         masked_secret_count=masked_count,
     )

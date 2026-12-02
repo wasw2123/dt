@@ -1,7 +1,7 @@
 """Strictly typed LangGraph StudyState, Pydantic RubricGrade, and Citation verifier (zero Any)."""
 
 from collections.abc import Sequence
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, Field
 
@@ -30,6 +30,7 @@ class ConceptTargetDict(TypedDict):
     prerequisite_summaries: list[str]
     initial_status: MasteryStatusLiteral
     code_evidence: str
+    scoped_diff_context: NotRequired[str]
 
 
 class CitationDocDict(TypedDict):

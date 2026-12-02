@@ -1,21 +1,32 @@
 """Local Git diff / file code collector with mandatory 1st-layer pre-masking and AST context."""
 
+import hashlib
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
-from dt_shared.diff_parser import detect_language, extract_file_contexts, parse_unified_diff
+from dt_shared.diff_parser import (
+    detect_language,
+    extract_file_contexts,
+    parse_unified_diff,
+    select_file_contexts_round_robin,
+)
 from dt_shared.sanitizer import (
+    SanitizePolicy,
     is_excluded_path,
     mask_secrets_in_text,
     sanitize_code_text,
     sanitize_diff,
 )
 from dt_shared.schemas import (
+    DEFAULT_MAX_DIFF_LINES,
     MAX_CONTEXT_SNIPPETS,
+    MIN_DIFF_LINES_LIMIT,
+    SERVER_MAX_DIFF_LINES,
     CodeIngestRequest,
     CommitIngestRequest,
     FileContextSnippet,
@@ -26,6 +37,8 @@ _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@+-]+$")
 _LINE_RANGE_RE = re.compile(r"^(?P<path>.+?):(?P<start>\d+)-(?P<end>\d+)$")
 _SSH_REMOTE_RE = re.compile(r"^[^@]+@[^:]+:(?P<path>.+)$")
 _BINARY_SNIFF_BYTES = 8192
+_MAX_PATH_FILTERS = 20
+_MAX_PATH_FILTER_LEN = 256
 
 
 class CollectorError(RuntimeError):
@@ -65,6 +78,48 @@ def validate_git_ref(ref: str) -> str:
     if not cleaned or cleaned.startswith("-") or not _SAFE_GIT_REF_RE.fullmatch(cleaned):
         raise CollectorError(f"유효하지 않은 Git 커밋/참조 형식입니다: {ref!r}")
     return cleaned
+
+
+def validate_max_lines(max_lines: int) -> int:
+    if max_lines < MIN_DIFF_LINES_LIMIT or max_lines > SERVER_MAX_DIFF_LINES:
+        raise CollectorError(
+            f"--max-lines 값은 {MIN_DIFF_LINES_LIMIT}~{SERVER_MAX_DIFF_LINES} 범위여야 합니다: "
+            f"{max_lines}"
+        )
+    return max_lines
+
+
+def validate_git_pathspec(raw_path: str, *, cwd: Path, repo_root: Path) -> str:
+    """Validate and normalize a relative Git pathspec, blocking option/magic/traversal injection."""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned or len(cleaned) > _MAX_PATH_FILTER_LEN or "\x00" in cleaned:
+        raise CollectorError(f"유효하지 않은 --path 경로입니다: {raw_path!r}")
+    if cleaned.startswith(("-", ":", "/")):
+        raise CollectorError(
+            f"보안상 허용되지 않는 --path 형식입니다(옵션·매직·절대경로 금지): {raw_path!r}"
+        )
+    while cleaned.startswith("./"):
+        cleaned = cleaned.removeprefix("./")
+    if not cleaned:
+        raise CollectorError(f"유효하지 않은 --path 경로입니다: {raw_path!r}")
+
+    posix = PurePosixPath(cleaned)
+    if ".." in posix.parts:
+        raise CollectorError(f"상위 디렉터리 탐색(..)은 --path에 사용할 수 없습니다: {raw_path!r}")
+
+    normalized = posix.as_posix()
+    # If invoked inside a subdirectory and the path resolves relative to cwd, rebase to repo_root
+    resolved_root = repo_root.resolve()
+    resolved_cwd = cwd.resolve()
+    if resolved_cwd != resolved_root and not (resolved_root / normalized).exists():
+        candidate = (resolved_cwd / normalized).resolve()
+        try:
+            rel_to_root = candidate.relative_to(resolved_root).as_posix()
+            if candidate.exists() and rel_to_root != ".":
+                normalized = rel_to_root
+        except ValueError:
+            pass
+    return normalized
 
 
 def _resolve_git_binary() -> str:
@@ -158,25 +213,52 @@ def prepare_commit_ingest(
     commit_ref: str | None = None,
     staged: bool = False,
     user_note: str | None = None,
+    paths: Sequence[str] | None = None,
+    max_lines: int = DEFAULT_MAX_DIFF_LINES,
 ) -> PreparedCommitIngest:
     """Collect commit/staged diff and enforce 1st-layer local secret masking before HTTP."""
+    validated_max_lines = validate_max_lines(max_lines)
     repo_root = _ensure_git_repo(cwd)
     repo_name = _detect_repo_name(repo_root)
+
+    validated_paths: list[str] = []
+    excluded_requested: list[str] = []
+    if paths:
+        if len(paths) > _MAX_PATH_FILTERS:
+            raise CollectorError(
+                f"--path 옵션은 최대 {_MAX_PATH_FILTERS}개까지 지정할 수 있습니다."
+            )
+        seen_paths: set[str] = set()
+        for raw_p in paths:
+            norm = validate_git_pathspec(raw_p, cwd=cwd, repo_root=repo_root)
+            if is_excluded_path(norm):
+                excluded_requested.append(norm)
+                continue
+            if norm not in seen_paths:
+                seen_paths.add(norm)
+                validated_paths.append(norm)
+        if excluded_requested and not validated_paths:
+            raise ExcludedOnlyError(
+                "제외 대상 경로만 지정되어 전송을 중단했습니다.",
+                excluded_files=excluded_requested,
+            )
+
+    pathspec_args = ["--", *validated_paths] if validated_paths else []
 
     commit_sha: str | None = None
     commit_message: str | None = None
 
     if staged:
         diff_proc = _run_git(
-            ["diff", "--cached", "--unified=3", "--no-color", "--no-ext-diff"],
+            ["diff", "--cached", "--unified=3", "--no-color", "--no-ext-diff", *pathspec_args],
             cwd=repo_root,
         )
         raw_diff = diff_proc.stdout
     else:
         target = validate_git_ref(commit_ref) if commit_ref else "HEAD"
         sha_proc = _run_git(["rev-parse", "--verify", f"{target}^{{commit}}"], cwd=repo_root)
-        commit_sha = sha_proc.stdout.strip()
-        msg_proc = _run_git(["log", "-1", "--pretty=%B", commit_sha], cwd=repo_root)
+        raw_commit_sha = sha_proc.stdout.strip()
+        msg_proc = _run_git(["log", "-1", "--pretty=%B", raw_commit_sha], cwd=repo_root)
         raw_message = msg_proc.stdout.strip()
         if raw_message:
             masked_msg, _ = mask_secrets_in_text(raw_message)
@@ -189,16 +271,38 @@ def prepare_commit_ingest(
                 "--unified=3",
                 "--no-color",
                 "--no-ext-diff",
-                commit_sha,
+                raw_commit_sha,
+                *pathspec_args,
             ],
             cwd=repo_root,
         )
         raw_diff = diff_proc.stdout
 
+        if validated_paths:
+            # Scope commit_sha per path set so path-filtered slices never collide with full commit
+            digest = hashlib.sha256("\n".join(sorted(validated_paths)).encode("utf-8")).hexdigest()[
+                :12
+            ]
+            commit_sha = f"{raw_commit_sha[:40]}-p-{digest}"
+            path_tag = ", ".join(validated_paths[:3]) + (
+                ", ..." if len(validated_paths) > 3 else ""
+            )
+            base_msg = commit_message or f"commit {raw_commit_sha[:8]}"
+            commit_message = f"{base_msg} [paths: {path_tag}]"[:2000]
+        else:
+            commit_sha = raw_commit_sha
+
     if not raw_diff.strip():
+        if validated_paths:
+            raise EmptyDiffInfo(
+                f"[INFO] 지정한 경로({', '.join(validated_paths)})에 변경 사항이 없습니다."
+            )
         raise EmptyDiffInfo("[INFO] 변경 사항이 없습니다.")
 
-    sanitized_diff, report = sanitize_diff(raw_diff)
+    sanitized_diff, report = sanitize_diff(
+        raw_diff,
+        policy=SanitizePolicy(max_lines=validated_max_lines),
+    )
     if not sanitized_diff.strip():
         if report.excluded_files:
             raise ExcludedOnlyError(
@@ -213,16 +317,20 @@ def prepare_commit_ingest(
             "바이너리 파일 또는 삭제된 파일만 포함되어 분석할 텍스트 diff가 없습니다."
         )
 
+    git_blob_ref = "" if staged else (commit_sha.split("-p-", 1)[0] if commit_sha else "HEAD")
     source_lookup: dict[str, str] = {}
     for pf in parsed.files:
         if pf.is_binary or pf.change_type == "deleted" or is_excluded_path(pf.file_path):
             continue
-        blob_spec = f":{pf.file_path}" if staged else f"{commit_sha}:{pf.file_path}"
+        blob_spec = f":{pf.file_path}" if staged else f"{git_blob_ref}:{pf.file_path}"
         source_text = _read_git_blob(repo_root, blob_spec)
         if source_text is not None:
             source_lookup[pf.file_path] = source_text
 
-    contexts = extract_file_contexts(parsed, source_lookup)[:MAX_CONTEXT_SNIPPETS]
+    contexts = select_file_contexts_round_robin(
+        extract_file_contexts(parsed, source_lookup),
+        MAX_CONTEXT_SNIPPETS,
+    )
 
     masked_note: str | None = None
     if user_note and user_note.strip():
@@ -256,8 +364,10 @@ def prepare_code_ingest(
     cwd: Path,
     target_spec: str | None = None,
     user_note: str | None = None,
+    max_lines: int = DEFAULT_MAX_DIFF_LINES,
 ) -> PreparedCodeIngest:
     """Collect either a file[:start-end] snippet (works outside Git) or working-tree diff."""
+    validated_max_lines = validate_max_lines(max_lines)
     masked_note: str | None = None
     if user_note and user_note.strip():
         masked_note, _ = mask_secrets_in_text(user_note.strip())
@@ -281,7 +391,10 @@ def prepare_code_ingest(
         if not raw_diff.strip():
             raise EmptyDiffInfo("[INFO] 변경 사항이 없습니다.")
 
-        sanitized_diff, report = sanitize_diff(raw_diff)
+        sanitized_diff, report = sanitize_diff(
+            raw_diff,
+            policy=SanitizePolicy(max_lines=validated_max_lines),
+        )
         if not sanitized_diff.strip():
             if report.excluded_files:
                 raise ExcludedOnlyError(
@@ -299,7 +412,10 @@ def prepare_code_ingest(
             if source_text is not None:
                 source_lookup[pf.file_path] = source_text
 
-        contexts = extract_file_contexts(parsed, source_lookup)[:MAX_CONTEXT_SNIPPETS]
+        contexts = select_file_contexts_round_robin(
+            extract_file_contexts(parsed, source_lookup),
+            MAX_CONTEXT_SNIPPETS,
+        )
         req = CodeIngestRequest(
             repo_name=repo_name,
             target_spec=None,
@@ -354,7 +470,11 @@ def prepare_code_ingest(
     except ValueError:
         display_path = resolved.name
 
-    sanitized_code, report = sanitize_code_text(selected_text, file_path=display_path)
+    sanitized_code, report = sanitize_code_text(
+        selected_text,
+        file_path=display_path,
+        policy=SanitizePolicy(max_lines=validated_max_lines),
+    )
     if not sanitized_code.strip():
         raise ExcludedOnlyError(
             f"민감/제외 대상 파일({display_path})은 전송할 수 없습니다.",
