@@ -74,7 +74,7 @@ export default function StudySessionPage() {
   const [rateLimitedInfo, setRateLimitedInfo] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const loadStudySession = useCallback(async () => {
+  const loadStudySession = useCallback(async (isCancelled: () => boolean) => {
     if (!itemId) {
       return;
     }
@@ -83,16 +83,26 @@ export default function StudySessionPage() {
     setRateLimitedInfo(null);
     try {
       const detail = await getQueueItemDetail(itemId);
+      if (isCancelled()) {
+        return;
+      }
       setItem(detail);
 
       if (detail.queue_status === "completed" && detail.latest_session_id) {
         const completed = await getStudySession(detail.latest_session_id);
-        setSession(completed);
+        if (!isCancelled()) {
+          setSession(completed);
+        }
       } else {
         const active = await startOrResumeStudySession(detail.id);
-        setSession(active);
+        if (!isCancelled()) {
+          setSession(active);
+        }
       }
     } catch (err) {
+      if (isCancelled()) {
+        return;
+      }
       if (err instanceof DTClientError && err.status === 429) {
         setRateLimitedInfo(err.message);
       } else if (err instanceof DTClientError) {
@@ -101,12 +111,18 @@ export default function StudySessionPage() {
         setErrorMsg("학습 세션을 불러오는 중 오류가 발생했습니다.");
       }
     } finally {
-      setLoadingInit(false);
+      if (!isCancelled()) {
+        setLoadingInit(false);
+      }
     }
   }, [itemId]);
 
   useEffect(() => {
-    void loadStudySession();
+    let cancelled = false;
+    void loadStudySession(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [loadStudySession]);
 
   useEffect(() => {

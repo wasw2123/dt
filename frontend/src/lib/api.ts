@@ -177,11 +177,21 @@ export async function getConceptHistory(conceptId: string): Promise<ConceptHisto
   );
 }
 
+const inFlightSessionStarts = new Map<string, Promise<SessionState>>();
+
 export async function startOrResumeStudySession(ingestedItemId: string): Promise<SessionState> {
-  return requestJson<SessionState>("/api/v1/sessions", {
+  const existing = inFlightSessionStarts.get(ingestedItemId);
+  if (existing) {
+    return existing;
+  }
+  const promise = requestJson<SessionState>("/api/v1/sessions", {
     method: "POST",
     body: JSON.stringify({ ingested_item_id: ingestedItemId }),
+  }).finally(() => {
+    inFlightSessionStarts.delete(ingestedItemId);
   });
+  inFlightSessionStarts.set(ingestedItemId, promise);
+  return promise;
 }
 
 export async function getStudySession(sessionId: string): Promise<SessionState> {

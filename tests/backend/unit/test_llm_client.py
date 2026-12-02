@@ -242,3 +242,31 @@ async def test_gateway_unsupported_response_format_and_reasoning_fallback_cached
         assert "response_format" not in payloads[3]
         assert "temperature" not in payloads[3]
         assert payloads[3]["max_completion_tokens"] == 500
+
+
+async def test_reasoning_model_truncation_bumps_completion_budget_to_at_least_4096() -> None:
+    seen_limits: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "temperature" in body:
+            return httpx.Response(
+                502,
+                json={"error": {"message": "provider_error", "code": "provider_error"}},
+            )
+        limit = int(body["max_completion_tokens"])
+        seen_limits.append(limit)
+        if len(seen_limits) == 1:
+            return httpx.Response(200, json=_ok_json("잘린 해설...", finish_reason="length"))
+        return httpx.Response(200, json=_ok_json("완전한 심화 해설입니다.", finish_reason="stop"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        res = await client.complete("sys", "usr", tier="strong", max_tokens=1100)
+        assert res.content == "완전한 심화 해설입니다."
+        assert seen_limits == [1100, 4096]
