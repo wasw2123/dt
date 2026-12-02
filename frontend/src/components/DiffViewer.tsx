@@ -1,0 +1,114 @@
+"use client";
+
+import { useState } from "react";
+import type { QueueItemDetail } from "@/lib/types";
+
+interface DiffViewerProps {
+  item: QueueItemDetail;
+}
+
+function classifyDiffLine(line: string): string {
+  if (line.startsWith("diff --git ") || line.startsWith("+++ ") || line.startsWith("--- ")) {
+    return "bg-slate-800/90 font-semibold text-slate-200";
+  }
+  if (line.startsWith("@@ ")) {
+    return "bg-sky-950/70 text-sky-300";
+  }
+  if (line.startsWith("+")) {
+    return "bg-emerald-950/60 text-emerald-200";
+  }
+  if (line.startsWith("-")) {
+    return "bg-rose-950/60 text-rose-200";
+  }
+  return "text-slate-300";
+}
+
+export function DiffViewer({ item }: DiffViewerProps) {
+  const [showContexts, setShowContexts] = useState(false);
+  const diffLines = item.sanitized_diff ? item.sanitized_diff.split("\n") : [];
+
+  return (
+    <section className="flex h-full flex-col rounded-xl border border-slate-200 bg-white shadow-2xs">
+      <div className="border-b border-slate-200 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">변경 코드 · Diff 맥락</h2>
+            <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+              {item.repo_name ?? item.source_type}
+              {item.commit_sha ? ` · ${item.commit_sha.slice(0, 8)}` : ""}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+            <span className="rounded bg-slate-100 px-2 py-0.5 text-slate-700">
+              P{item.priority_score}
+            </span>
+            <span className="rounded bg-emerald-50 px-2 py-0.5 text-emerald-800">
+              마스킹 {item.masking_report.masked_secret_count}건
+            </span>
+            {item.file_contexts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowContexts((v) => !v)}
+                className="cursor-pointer rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-700 hover:bg-slate-50"
+              >
+                {showContexts ? "Diff 보기" : `함수 맥락 (${item.file_contexts.length})`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {item.user_note && (
+          <p className="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900">
+            <span className="font-semibold">학습 메모: </span>
+            {item.user_note}
+          </p>
+        )}
+
+        {item.masking_report.excluded_files.length > 0 && (
+          <p className="mt-1.5 text-[11px] text-slate-500">
+            제외 파일: <span className="font-mono">{item.masking_report.excluded_files.join(", ")}</span>
+          </p>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-auto bg-slate-950 p-3 font-mono text-xs leading-5">
+        {!showContexts ? (
+          diffLines.length === 0 ? (
+            <p className="p-4 text-slate-400">표시할 diff 내용이 없습니다.</p>
+          ) : (
+            <pre className="whitespace-pre-wrap break-all">
+              {diffLines.map((line, idx) => (
+                <div key={idx} className={`px-2 py-0.5 ${classifyDiffLine(line)}`}>
+                  <span className="mr-3 inline-block w-7 select-none text-right text-slate-500">
+                    {idx + 1}
+                  </span>
+                  <span>{line || " "}</span>
+                </div>
+              ))}
+            </pre>
+          )
+        ) : (
+          <div className="space-y-4">
+            {item.file_contexts.map((ctx, idx) => (
+              <div
+                key={`${ctx.file_path}-${ctx.start_line}-${idx}`}
+                className="overflow-hidden rounded border border-slate-800"
+              >
+                <div className="flex items-center justify-between bg-slate-900 px-3 py-1.5 text-[11px] text-slate-300">
+                  <span>
+                    {ctx.file_path}
+                    {ctx.symbol_name ? ` — ${ctx.symbol_name}()` : ""}
+                  </span>
+                  <span className="text-slate-500">
+                    L{ctx.start_line}-L{ctx.end_line} ({ctx.language})
+                  </span>
+                </div>
+                <pre className="overflow-x-auto p-3 text-slate-200">{ctx.content}</pre>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

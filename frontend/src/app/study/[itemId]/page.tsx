@@ -1,0 +1,464 @@
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { DiffViewer } from "@/components/DiffViewer";
+import { StatusBadge } from "@/components/StatusBadge";
+import {
+  DTClientError,
+  getQueueItemDetail,
+  getStudySession,
+  isSafeHttpUrl,
+  startOrResumeStudySession,
+  streamStudyAction,
+} from "@/lib/api";
+import type { QueueItemDetail, SessionState, StudyTurnItem } from "@/lib/types";
+
+const TURN_STYLE: Record<
+  string,
+  { title: string; cardClass: string; badgeClass: string }
+> = {
+  brief_explain: {
+    title: "핵심 원리 요약 (brief_explain)",
+    cardClass: "border-cyan-200 bg-cyan-50/40",
+    badgeClass: "bg-cyan-100 text-cyan-900",
+  },
+  question: {
+    title: "확인 질문 (question)",
+    cardClass: "border-slate-300 bg-white",
+    badgeClass: "bg-slate-900 text-white",
+  },
+  grade_feedback: {
+    title: "채점 피드백 (grade_feedback)",
+    cardClass: "border-slate-200 bg-slate-50",
+    badgeClass: "bg-slate-200 text-slate-800",
+  },
+  deep_explain_code: {
+    title: "1차 심화 — 코드 맥락 상세 해설",
+    cardClass: "border-amber-200 bg-amber-50/40",
+    badgeClass: "bg-amber-100 text-amber-900",
+  },
+  deep_explain_fundamental: {
+    title: "2차 심화 — 선행 기본기 원리 분해",
+    cardClass: "border-rose-200 bg-rose-50/40",
+    badgeClass: "bg-rose-100 text-rose-900",
+  },
+  tradeoff_extra: {
+    title: "트레이드오프 보충",
+    cardClass: "border-sky-200 bg-sky-50/40",
+    badgeClass: "bg-sky-100 text-sky-900",
+  },
+};
+
+function drilldownLabel(level: number): string {
+  if (level === 0) {
+    return "초기 단계";
+  }
+  if (level === 1) {
+    return "1차 심화 후 보완";
+  }
+  return "2차 선행 원리 확인 (최종)";
+}
+
+export default function StudySessionPage() {
+  const params = useParams<{ itemId: string }>();
+  const itemId = typeof params.itemId === "string" ? params.itemId : "";
+
+  const [item, setItem] = useState<QueueItemDetail | null>(null);
+  const [session, setSession] = useState<SessionState | null>(null);
+  const [answer, setAnswer] = useState("");
+  const [loadingInit, setLoadingInit] = useState(true);
+  const [streamingStage, setStreamingStage] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [rateLimitedInfo, setRateLimitedInfo] = useState<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const loadStudySession = useCallback(async () => {
+    if (!itemId) {
+      return;
+    }
+    setLoadingInit(true);
+    setErrorMsg(null);
+    setRateLimitedInfo(null);
+    try {
+      const detail = await getQueueItemDetail(itemId);
+      setItem(detail);
+
+      if (detail.queue_status === "completed" && detail.latest_session_id) {
+        const completed = await getStudySession(detail.latest_session_id);
+        setSession(completed);
+      } else {
+        const active = await startOrResumeStudySession(detail.id);
+        setSession(active);
+      }
+    } catch (err) {
+      if (err instanceof DTClientError && err.status === 429) {
+        setRateLimitedInfo(err.message);
+      } else if (err instanceof DTClientError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg("학습 세션을 불러오는 중 오류가 발생했습니다.");
+      }
+    } finally {
+      setLoadingInit(false);
+    }
+  }, [itemId]);
+
+  useEffect(() => {
+    void loadStudySession();
+  }, [loadStudySession]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [session?.turns.length, streamingStage]);
+
+  async function executeStreamAction(action: "answer" | "reveal", text?: string) {
+    if (!session || streamingStage) {
+      return;
+    }
+    setErrorMsg(null);
+    setRateLimitedInfo(null);
+    setStreamingStage(action === "answer" ? "답변 전송 중..." : "심화 해설 요청 중...");
+
+    try {
+      for await (const ev of streamStudyAction(session.session_id, action, text)) {
+        if (ev.event === "stage") {
+          setStreamingStage(ev.data.message);
+        } else if (ev.event === "turn") {
+          setSession((prev) => {
+            if (!prev) {
+              return prev;
+            }
+            const exists = prev.turns.some((t) => t.id === ev.data.id);
+            if (exists) {
+              return prev;
+            }
+            return { ...prev, turns: [...prev.turns, ev.data] };
+          });
+        } else if (ev.event === "session") {
+          setSession(ev.data);
+        } else if (ev.event === "error") {
+          setErrorMsg(ev.data.detail);
+        }
+      }
+      if (action === "answer") {
+        setAnswer("");
+      }
+    } catch (err) {
+      if (err instanceof DTClientError && err.status === 429) {
+        setRateLimitedInfo(err.message);
+      } else if (err instanceof DTClientError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg("스트리밍 처리 중 통신 오류가 발생했습니다.");
+      }
+    } finally {
+      setStreamingStage(null);
+    }
+  }
+
+  function handleAnswerSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const cleaned = answer.trim();
+    if (!cleaned) {
+      return;
+    }
+    void executeStreamAction("answer", cleaned);
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      const cleaned = answer.trim();
+      if (cleaned) {
+        void executeStreamAction("answer", cleaned);
+      }
+    }
+  }
+
+  const conceptNameById: Record<string, string> = {};
+  for (const c of session?.target_concepts ?? []) {
+    conceptNameById[c.concept_id] = `${c.name} (${c.slug})`;
+  }
+
+  function renderTurn(turn: StudyTurnItem) {
+    if (turn.turn_type === "user_answer") {
+      return (
+        <div key={turn.id} className="flex justify-end">
+          <div className="max-w-[85%] rounded-xl bg-slate-900 px-4 py-3 text-sm leading-6 text-white">
+            <div className="mb-1 text-[11px] text-slate-300">내 답변</div>
+            <p className="whitespace-pre-wrap">{turn.content}</p>
+          </div>
+        </div>
+      );
+    }
+
+    const style = TURN_STYLE[turn.turn_type] ?? {
+      title: turn.turn_type,
+      cardClass: "border-slate-200 bg-white",
+      badgeClass: "bg-slate-100 text-slate-800",
+    };
+
+    const conceptTitle = conceptNameById[turn.concept_id] ?? turn.concept_id.slice(0, 8);
+
+    return (
+      <article
+        key={turn.id}
+        className={`rounded-xl border p-4 text-sm leading-6 shadow-2xs ${style.cardClass}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`rounded px-2 py-0.5 text-xs font-semibold ${style.badgeClass}`}>
+              {style.title}
+            </span>
+            {turn.turn_type === "question" && (
+              <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                {drilldownLabel(turn.drilldown_level)}
+              </span>
+            )}
+            {turn.turn_type === "grade_feedback" && turn.rubric_result?.grade && (
+              <StatusBadge status={turn.rubric_result.grade} />
+            )}
+          </div>
+          <span className="font-mono text-[11px] text-slate-500">{conceptTitle}</span>
+        </div>
+
+        <p className="mt-3 whitespace-pre-wrap text-slate-800">{turn.content}</p>
+
+        {turn.turn_type === "grade_feedback" && turn.rubric_result && (
+          <div className="mt-3 space-y-1.5 rounded-lg border border-slate-200 bg-white p-3 text-xs">
+            {turn.rubric_result.matched_points && turn.rubric_result.matched_points.length > 0 && (
+              <p className="text-emerald-800">
+                <span className="font-semibold">정확히 설명한 요소: </span>
+                {turn.rubric_result.matched_points.join("; ")}
+              </p>
+            )}
+            {turn.rubric_result.missing_points && turn.rubric_result.missing_points.length > 0 && (
+              <p className="text-amber-800">
+                <span className="font-semibold">누락된 요소: </span>
+                {turn.rubric_result.missing_points.join("; ")}
+              </p>
+            )}
+            {turn.rubric_result.misconceptions && turn.rubric_result.misconceptions.length > 0 && (
+              <p className="text-rose-800">
+                <span className="font-semibold">오개념: </span>
+                {turn.rubric_result.misconceptions.join("; ")}
+              </p>
+            )}
+            {turn.rubric_result.citations_unverified && (
+              <p className="font-medium text-amber-800">
+                [출처 미검증] 검색된 공식 문서 청크와 일치하는 인용이 확인되지 않았습니다.
+              </p>
+            )}
+          </div>
+        )}
+
+        {turn.citations.length > 0 && (
+          <div className="mt-3 border-t border-slate-200/80 pt-2.5 text-xs">
+            <div className="font-semibold text-slate-700">공식 문서 근거 (Citation)</div>
+            <ul className="mt-1 space-y-1">
+              {turn.citations.map((cite) => (
+                <li key={`${turn.id}-${cite.chunk_id}`} className="flex items-center gap-1.5">
+                  <span className="font-mono text-[10px] text-slate-400">
+                    [{cite.chunk_id.slice(0, 8)}]
+                  </span>
+                  {isSafeHttpUrl(cite.source_url) ? (
+                    <a
+                      href={cite.source_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-sky-700 underline hover:text-sky-900"
+                    >
+                      {cite.source_name} — {cite.section_title}
+                    </a>
+                  ) : (
+                    <span className="text-slate-600">
+                      {cite.source_name} — {cite.section_title}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {turn.token_usage?.model && (
+          <div className="mt-2 text-right font-mono text-[10px] text-slate-400">
+            {turn.token_usage.model} · in {turn.token_usage.prompt_tokens ?? 0} / out{" "}
+            {turn.token_usage.completion_tokens ?? 0}
+          </div>
+        )}
+      </article>
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-slate-50">
+      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-6 py-3">
+          <div className="flex items-center gap-3">
+            <Link
+              href="/"
+              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              ← 대시보드로 돌아가기
+            </Link>
+            <h1 className="text-sm font-bold text-slate-900">
+              {item?.user_note || item?.commit_message || "적응형 2단계 심화 학습 세션"}
+            </h1>
+          </div>
+
+          {session && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-mono text-slate-500">
+                개념 진행 {Math.min(session.current_concept_index + (session.status === "active" ? 1 : 0), session.total_concepts)} / {session.total_concepts}
+              </span>
+              {session.target_concepts.map((c) => (
+                <span
+                  key={c.concept_id}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs"
+                >
+                  <StatusBadge status={c.current_status} compact />
+                  <span className="max-w-44 truncate text-slate-700">{c.name}</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </header>
+
+      <main className="mx-auto grid w-full max-w-7xl flex-1 gap-6 px-6 py-5 lg:grid-cols-12">
+        {/* Left Pane: Diff & AST Function Context Viewer */}
+        <div className="lg:col-span-5 lg:h-[calc(100vh-110px)] lg:sticky lg:top-20">
+          {item ? (
+            <DiffViewer item={item} />
+          ) : (
+            <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+              {loadingInit ? "코드 변경 내역을 불러오는 중..." : "항목 정보를 찾을 수 없습니다."}
+            </div>
+          )}
+        </div>
+
+        {/* Right Pane: SSE Adaptive Study Session */}
+        <section className="flex flex-col rounded-xl border border-slate-200 bg-white shadow-2xs lg:col-span-7">
+          <div className="flex-1 space-y-4 overflow-y-auto p-5">
+            {loadingInit && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-6 text-center text-sm text-slate-600">
+                하이브리드 RAG 공식 문서 검색 및 학습 세션을 준비하고 있습니다...
+              </div>
+            )}
+
+            {rateLimitedInfo && (
+              <div
+                role="alert"
+                className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900"
+              >
+                <p className="font-semibold">데모 호출 한도 도달 (429 Too Many Requests)</p>
+                <p className="mt-1 text-xs leading-5">{rateLimitedInfo}</p>
+                <Link
+                  href="/"
+                  className="mt-3 inline-block rounded-md bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
+                >
+                  대시보드에서 완료된 샘플 미리보기 보기
+                </Link>
+              </div>
+            )}
+
+            {errorMsg && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+              >
+                {errorMsg}
+              </div>
+            )}
+
+            {session?.resumed && session.status === "active" && (
+              <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-2 text-xs text-sky-900">
+                PostgreSQL LangGraph 체크포인트에서 직전 질문 상태를 복원했습니다.
+              </div>
+            )}
+
+            {session?.turns.map((turn) => renderTurn(turn))}
+
+            {streamingStage && (
+              <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-medium text-slate-700">
+                <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-slate-900" />
+                <span>{streamingStage}</span>
+              </div>
+            )}
+
+            {session?.status === "completed" && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950">
+                <div className="font-bold">학습 세션이 완료되었습니다.</div>
+                <p className="mt-1 text-xs text-emerald-800">
+                  각 개념의 이해도 상태와 간격 반복 복습 주기가 DB에 반영되었습니다.
+                </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {session.target_concepts.map((c) => (
+                    <span
+                      key={c.concept_id}
+                      className="inline-flex items-center gap-1.5 rounded border border-emerald-200 bg-white px-2.5 py-1 text-xs"
+                    >
+                      <StatusBadge status={c.current_status} />
+                      <span className="font-medium text-slate-900">{c.name}</span>
+                    </span>
+                  ))}
+                </div>
+                <div className="mt-4">
+                  <Link
+                    href="/"
+                    className="inline-block rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    대시보드에서 갱신된 이해도 확인하기
+                  </Link>
+                </div>
+              </div>
+            )}
+
+            <div ref={bottomRef} />
+          </div>
+
+          {session && session.status === "active" && (
+            <form
+              onSubmit={handleAnswerSubmit}
+              className="border-t border-slate-200 bg-slate-50/70 p-4"
+            >
+              <label htmlFor="study-answer" className="block text-xs font-semibold text-slate-700">
+                답변 입력 (Cmd/Ctrl + Enter로 제출)
+              </label>
+              <textarea
+                id="study-answer"
+                rows={4}
+                disabled={streamingStage !== null}
+                value={answer}
+                onChange={(e) => setAnswer(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder="핵심 동작 원리, 예외 조건, 트레이드오프를 본인 말로 직접 설명해 보세요."
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white p-3 text-sm text-slate-900 focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
+              />
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={streamingStage !== null}
+                  onClick={() => void executeStreamAction("reveal")}
+                  className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  모름 / 해설 먼저 보기 (/reveal)
+                </button>
+                <button
+                  type="submit"
+                  disabled={streamingStage !== null || !answer.trim()}
+                  className="cursor-pointer rounded-lg bg-slate-900 px-5 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {streamingStage ? "채점 처리 중..." : "답변 제출"}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}
