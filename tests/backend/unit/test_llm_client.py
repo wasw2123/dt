@@ -145,7 +145,7 @@ async def test_structured_output_feeds_validation_error_back_and_fails_after_bud
 
 
 async def test_gateway_parameter_rejection_falls_back_and_401_does_not_retry() -> None:
-    payloads: list[dict] = []
+    payloads: list[dict[str, object]] = []
 
     def param_reject_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -186,4 +186,59 @@ async def test_gateway_parameter_rejection_falls_back_and_401_does_not_retry() -
         with pytest.raises(LLMClientError) as exc_info:
             await client.complete("sys", "usr")
         assert exc_info.value.status_code == 401
-        assert auth_calls == 1  # Non-retryable 401 must fail immediately without retries
+        assert auth_calls == 1
+
+
+async def test_gateway_unsupported_response_format_and_reasoning_fallback_cached() -> None:
+    payloads: list[dict[str, object]] = []
+
+    def combined_reject_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        payloads.append(body)
+        if "response_format" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Requested feature is not supported.",
+                        "code": "unsupported_feature",
+                    }
+                },
+            )
+        if "temperature" in body:
+            return httpx.Response(
+                502,
+                json={
+                    "error": {
+                        "message": "Provider returned an error.",
+                        "code": "provider_error",
+                    }
+                },
+            )
+        return httpx.Response(200, json=_ok_json('{"grade": "pass", "score": 99}'))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(combined_reject_handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        # 1st call probes: drops response_format -> switches to reasoning_compat -> succeeds
+        parsed1, resp1 = await client.complete_structured(
+            "sys", "usr", _SamplePayload, tier="strong", max_tokens=500
+        )
+        assert parsed1.grade == "pass" and parsed1.score == 99
+        assert resp1.call_count == 3
+        assert len(payloads) == 3
+
+        # 2nd call reuses learned gateway capabilities in a single HTTP request!
+        parsed2, resp2 = await client.complete_structured(
+            "sys", "usr2", _SamplePayload, tier="strong", max_tokens=500
+        )
+        assert parsed2.score == 99
+        assert resp2.call_count == 1
+        assert len(payloads) == 4
+        assert "response_format" not in payloads[3]
+        assert "temperature" not in payloads[3]
+        assert payloads[3]["max_completion_tokens"] == 500
