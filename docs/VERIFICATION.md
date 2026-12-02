@@ -88,16 +88,31 @@
 
 ---
 
-## 4. 품질 게이트 공통 명령어
+## 4. Phase 2 마일스톤 통과 게이트
+
+| 마일스톤 | 통과 기준 | 현재 상태 |
+|---|---|---|
+| **M2.1 GitHub Webhook · Celery 비동기 워커** | `X-Hub-Signature-256` 상수 시간 검증·1 MiB 본문 제한·SSRF 방어(`api.github.com` 고정, 리다이렉트 차단)·JSON 전용 Celery 직렬화·2단계 노이즈 필터 및 멱등성·24h 만료 데모 정리 단위/통합 테스트 통과 | **완료** |
+| **M2.2 격리 데모 · Rate Limit · SSE · 웹 API** | `POST /api/v1/auth/demo` 격리 데모·`HttpOnly; SameSite=Lax` 쿠키 + CSRF `Origin`/`Origin: null` 차단·Redis Lua 원자적 슬라이딩 윈도우(10/h, 30/d → `429` + `Retry-After`)·429 시 사전 생성 미리보기 열람·SSE `/answer/stream`·`/reveal/stream`·웹 3종 수집 통합 테스트 통과 | **완료** |
+| **M2.3 Next.js 15 3블록 대시보드 · 학습 UI** | TypeScript strict(`any` 0건)·`dangerouslySetInnerHTML` 0건·`isSafeHttpUrl` XSS 가드·3블록 대시보드(`AuthGate`, `DashboardView`, `ConceptHistoryDrawer`, `WebIngestModal`)·분할 DiffViewer + SSE 학습 루프·`tsc --noEmit` 및 `next build` 통과 | **완료** |
+| **M2.4 라이브 브라우저 E2E 및 회귀 수정** | React 19 StrictMode 세션 시작 경쟁 조건 해결(인플라이트 중복 제거 + 대기형 행 잠금)·추론 모델(`gpt-5.5`) `max_completion_tokens` 천장 상향(`8192`) 및 3배 재시도 확장·실제 브라우저 E2E(AuthGate → 격리 데모 → P100 학습 → `/reveal/stream` → `/answer/stream` → 완료) 4xx/5xx 0건 · 콘솔 오류 0건 통과 | **완료** |
+
+---
+
+## 5. 품질 게이트 공통 명령어
 
 ```bash
-# 1. 정적 린트
+# 1. Python 정적 린트 (ruff S 보안 규칙 + ANN401 Any 금지 포함)
 uv run ruff check packages backend cli tests
 
-# 2. 계층 1 단위 테스트 (DB/네트워크 불필요)
-uv run pytest tests/shared tests/backend/unit -v
+# 2. 계층 1 단위 및 CLI 테스트 (DB/네트워크 불필요)
+uv run pytest tests/shared tests/backend/unit tests/cli -v
 
-# 3. 계층 2 통합 테스트 (Docker PostgreSQL + Ollama bge-m3 기동 필요)
+# 3. 계층 2 통합 테스트 (Docker PostgreSQL + Redis + Ollama bge-m3 기동 필요)
 docker compose up -d --wait
 uv run pytest -m integration -v
+
+# 4. Frontend 정적 타입 검사 및 프로덕션 빌드 (TypeScript strict, any 0건)
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
 ```
