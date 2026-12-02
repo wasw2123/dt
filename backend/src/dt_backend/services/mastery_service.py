@@ -7,8 +7,8 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dt_backend.graph.state import GradeLiteral, MasteryStatusLiteral
-from dt_backend.models import Concept, StudySession, StudyTurn, UserConceptMastery
+from dt_backend.graph.state import CitationRef, GradeLiteral, MasteryStatusLiteral
+from dt_backend.models import Concept, IngestedItem, StudySession, StudyTurn, UserConceptMastery
 
 REVIEW_INTERVAL_PASS_STREAK_1_DAYS = 14
 REVIEW_INTERVAL_PASS_STREAK_2_DAYS = 30
@@ -49,6 +49,36 @@ class ConceptMasteryItem(BaseModel):
     review_due: bool
     last_note: str | None
     recent_feedback_count: int
+
+
+class ConceptCommitHistoryItem(BaseModel):
+    ingested_item_id: uuid.UUID
+    source_type: str
+    repo_name: str | None
+    commit_sha: str | None
+    commit_message: str | None
+    user_note: str | None
+    queue_status: str
+    priority_score: int
+    created_at: datetime
+
+
+class ConceptTurnHistoryItem(BaseModel):
+    turn_id: uuid.UUID
+    session_id: uuid.UUID
+    turn_type: str
+    drilldown_level: int
+    content: str
+    rubric_result: dict[str, object] | None
+    citations: list[CitationRef]
+    created_at: datetime
+
+
+class ConceptHistoryResponse(BaseModel):
+    concept: ConceptMasteryItem
+    prerequisites: list[str]
+    related_commits: list[ConceptCommitHistoryItem]
+    recent_turns: list[ConceptTurnHistoryItem]
 
 
 class MasteryOverviewResponse(BaseModel):
@@ -219,4 +249,113 @@ async def get_mastery_overview(
         weak_concepts=weak_concepts,
         alerts=alerts,
         concepts=filtered_concepts,
+    )
+
+
+async def get_concept_history(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    concept_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+) -> ConceptHistoryResponse | None:
+    """Fetch per-concept commit and grading/drilldown history strictly scoped to `user_id`."""
+    current_time = now or datetime.now(UTC)
+    concept = await db.scalar(select(Concept).where(Concept.id == concept_id))
+    if concept is None:
+        return None
+
+    mastery = await db.scalar(
+        select(UserConceptMastery).where(
+            UserConceptMastery.user_id == user_id,
+            UserConceptMastery.concept_id == concept_id,
+        )
+    )
+
+    turn_rows = list(
+        (
+            await db.scalars(
+                select(StudyTurn)
+                .join(StudySession, StudyTurn.session_id == StudySession.id)
+                .where(
+                    StudySession.user_id == user_id,
+                    StudyTurn.concept_id == concept_id,
+                    StudyTurn.turn_type.in_(
+                        ["grade_feedback", "deep_explain_code", "deep_explain_fundamental"]
+                    ),
+                )
+                .order_by(StudyTurn.created_at.desc())
+                .limit(20)
+            )
+        ).all()
+    )
+    feedback_count = sum(1 for t in turn_rows if t.turn_type == "grade_feedback")
+
+    # Fetch user's recent items and match concept_id in extracted_concepts JSONB
+    recent_items = list(
+        (
+            await db.scalars(
+                select(IngestedItem)
+                .where(IngestedItem.user_id == user_id)
+                .order_by(IngestedItem.created_at.desc())
+                .limit(100)
+            )
+        ).all()
+    )
+    cid_str = str(concept_id)
+    related_commits: list[ConceptCommitHistoryItem] = []
+    for item in recent_items:
+        if any(str(e.get("concept_id")) == cid_str for e in (item.extracted_concepts or [])):
+            related_commits.append(
+                ConceptCommitHistoryItem(
+                    ingested_item_id=item.id,
+                    source_type=item.source_type,
+                    repo_name=item.repo_name,
+                    commit_sha=item.commit_sha,
+                    commit_message=item.commit_message,
+                    user_note=item.user_note,
+                    queue_status=item.queue_status,
+                    priority_score=item.priority_score,
+                    created_at=item.created_at,
+                )
+            )
+            if len(related_commits) >= 15:
+                break
+
+    next_review = mastery.next_review_at if mastery else None
+    concept_item = ConceptMasteryItem(
+        concept_id=concept.id,
+        slug=concept.slug,
+        domain=concept.domain,
+        name=concept.name,
+        summary=concept.summary,
+        status=_normalize_status(mastery.status if mastery else None),
+        pass_streak=mastery.pass_streak if mastery else 0,
+        last_verified_at=mastery.last_verified_at if mastery else None,
+        next_review_at=next_review,
+        regression_flagged=bool(mastery.regression_flagged) if mastery else False,
+        review_due=next_review is not None and next_review <= current_time,
+        last_note=mastery.last_note if mastery else None,
+        recent_feedback_count=feedback_count,
+    )
+
+    history_turns = [
+        ConceptTurnHistoryItem(
+            turn_id=t.id,
+            session_id=t.session_id,
+            turn_type=t.turn_type,
+            drilldown_level=t.drilldown_level,
+            content=t.content,
+            rubric_result=t.rubric_result,
+            citations=[CitationRef.model_validate(c) for c in (t.citations or [])],
+            created_at=t.created_at,
+        )
+        for t in turn_rows
+    ]
+
+    return ConceptHistoryResponse(
+        concept=concept_item,
+        prerequisites=list(concept.prerequisites or []),
+        related_commits=related_commits,
+        recent_turns=history_turns,
     )

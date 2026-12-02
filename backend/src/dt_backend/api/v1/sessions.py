@@ -1,18 +1,23 @@
-"""FastAPI routers for LangGraph study sessions (`/api/v1/sessions/*`)."""
+"""FastAPI routers for LangGraph study sessions and SSE streaming (`/api/v1/sessions/*`)."""
 
+import json
 import uuid
+from collections.abc import AsyncIterator
 from typing import Annotated
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from dt_backend.core.auth import get_current_user
 from dt_backend.core.database import get_db_session
-from dt_backend.models import User
+from dt_backend.models import StudySession, User
 from dt_backend.services.embedding_client import EmbeddingClientError
 from dt_backend.services.llm_client import LLMClientError
+from dt_backend.services.rate_limiter import enforce_demo_llm_rate_limit
 from dt_backend.services.session_service import (
     SessionConflictError,
     SessionNotFoundError,
@@ -47,10 +52,39 @@ def _get_study_graph(request: Request) -> StudyCompiledGraph:
     return request.app.state.study_graph
 
 
+def _format_sse(event: str, payload: dict[str, object]) -> str:
+    data_str = json.dumps(payload, ensure_ascii=False, default=str)
+    return f"event: {event}\ndata: {data_str}\n\n"
+
+
+async def _ensure_active_session_for_stream(
+    db: AsyncSession,
+    *,
+    session_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> None:
+    session = await db.scalar(
+        select(StudySession).where(
+            StudySession.id == session_id,
+            StudySession.user_id == user_id,
+        )
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="해당 학습 세션을 찾을 수 없습니다.",
+        )
+    if session.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="이미 종료된 학습 세션입니다.",
+        )
+
+
 @router.post("", response_model=SessionStateResponse, status_code=status.HTTP_200_OK)
 async def create_or_resume_session(
     payload: CreateSessionRequest,
-    current_user: Annotated[User, Depends(get_current_user)],
+    current_user: Annotated[User, Depends(enforce_demo_llm_rate_limit)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     graph: Annotated[StudyCompiledGraph, Depends(_get_study_graph)],
 ) -> SessionStateResponse:
@@ -94,7 +128,7 @@ async def read_session(
 async def submit_session_answer(
     session_id: uuid.UUID,
     payload: AnswerRequest,
-    current_user: Annotated[User, Depends(get_current_user)],
+    current_user: Annotated[User, Depends(enforce_demo_llm_rate_limit)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     graph: Annotated[StudyCompiledGraph, Depends(_get_study_graph)],
 ) -> SessionStateResponse:
@@ -125,7 +159,7 @@ async def submit_session_answer(
 @router.post("/{session_id}/reveal", response_model=SessionStateResponse)
 async def reveal_session_explanation(
     session_id: uuid.UUID,
-    current_user: Annotated[User, Depends(get_current_user)],
+    current_user: Annotated[User, Depends(enforce_demo_llm_rate_limit)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     graph: Annotated[StudyCompiledGraph, Depends(_get_study_graph)],
 ) -> SessionStateResponse:
@@ -149,3 +183,104 @@ async def reveal_session_explanation(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="LLM 심화 해설 생성 중 오류가 발생했습니다.",
         ) from exc
+
+
+@router.post("/{session_id}/answer/stream")
+async def submit_session_answer_stream(
+    session_id: uuid.UUID,
+    payload: AnswerRequest,
+    request: Request,
+    current_user: Annotated[User, Depends(enforce_demo_llm_rate_limit)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    graph: Annotated[StudyCompiledGraph, Depends(_get_study_graph)],
+) -> StreamingResponse:
+    """Stream study-turn progress and results as Server-Sent Events (SSE)."""
+    await _ensure_active_session_for_stream(db, session_id=session_id, user_id=current_user.id)
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+
+    async def event_stream() -> AsyncIterator[str]:
+        yield _format_sse(
+            "stage",
+            {"stage": "grading", "message": "답변 채점 및 공식 문서 출처 검증 중..."},
+        )
+        try:
+            async with session_factory() as stream_db:
+                state = await _session_service.submit_answer(
+                    stream_db, graph, current_user, session_id, payload.answer
+                )
+            for turn in state.new_turns:
+                yield _format_sse("turn", turn.model_dump(mode="json"))
+            yield _format_sse("session", state.model_dump(mode="json"))
+            yield _format_sse("done", {"status": state.status})
+        except SessionConflictError as exc:
+            yield _format_sse("error", {"status_code": 409, "detail": str(exc)})
+        except EmbeddingClientError as exc:
+            masked_err, _ = mask_secrets_in_text(str(exc))
+            logger.error("session_answer_stream_embedding_error", error=masked_err)
+            yield _format_sse(
+                "error",
+                {"status_code": 503, "detail": "임베딩 서비스를 일시적으로 사용할 수 없습니다."},
+            )
+        except LLMClientError as exc:
+            masked_err, _ = mask_secrets_in_text(str(exc))
+            logger.error("session_answer_stream_llm_error", error=masked_err)
+            yield _format_sse(
+                "error",
+                {"status_code": 502, "detail": "LLM 채점 처리 중 오류가 발생했습니다."},
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/{session_id}/reveal/stream")
+async def reveal_session_explanation_stream(
+    session_id: uuid.UUID,
+    request: Request,
+    current_user: Annotated[User, Depends(enforce_demo_llm_rate_limit)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    graph: Annotated[StudyCompiledGraph, Depends(_get_study_graph)],
+) -> StreamingResponse:
+    """Stream `/reveal` drilldown explanation and follow-up question as SSE."""
+    await _ensure_active_session_for_stream(db, session_id=session_id, user_id=current_user.id)
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+
+    async def event_stream() -> AsyncIterator[str]:
+        yield _format_sse(
+            "stage",
+            {"stage": "explaining", "message": "코드 맥락·선행 원리 심화 해설 생성 중..."},
+        )
+        try:
+            async with session_factory() as stream_db:
+                state = await _session_service.request_reveal(
+                    stream_db, graph, current_user, session_id
+                )
+            for turn in state.new_turns:
+                yield _format_sse("turn", turn.model_dump(mode="json"))
+            yield _format_sse("session", state.model_dump(mode="json"))
+            yield _format_sse("done", {"status": state.status})
+        except SessionConflictError as exc:
+            yield _format_sse("error", {"status_code": 409, "detail": str(exc)})
+        except EmbeddingClientError as exc:
+            masked_err, _ = mask_secrets_in_text(str(exc))
+            logger.error("session_reveal_stream_embedding_error", error=masked_err)
+            yield _format_sse(
+                "error",
+                {"status_code": 503, "detail": "임베딩 서비스를 일시적으로 사용할 수 없습니다."},
+            )
+        except LLMClientError as exc:
+            masked_err, _ = mask_secrets_in_text(str(exc))
+            logger.error("session_reveal_stream_llm_error", error=masked_err)
+            yield _format_sse(
+                "error",
+                {"status_code": 502, "detail": "LLM 심화 해설 생성 중 오류가 발생했습니다."},
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

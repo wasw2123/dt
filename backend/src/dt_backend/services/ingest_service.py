@@ -139,6 +139,8 @@ class IngestService:
         embedder: EmbeddingClient,
         user: User,
         req: CodeIngestRequest,
+        *,
+        source_type: Literal["cli_code", "web_input"] = "cli_code",
     ) -> IngestResponse:
         is_unified_diff = "diff --git " in req.diff_or_code_text
         target_path = None
@@ -149,7 +151,7 @@ class IngestService:
             llm=llm,
             embedder=embedder,
             user=user,
-            source_type="cli_code",
+            source_type=source_type,
             raw_text=req.diff_or_code_text,
             is_raw_code_only=not is_unified_diff,
             target_file_path=target_path,
