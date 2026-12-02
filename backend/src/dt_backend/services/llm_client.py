@@ -108,6 +108,14 @@ def strip_json_code_fence(text: str) -> str:
     return stripped
 
 
+def _is_response_format_rejection(status_code: int, body_text: str) -> bool:
+    if status_code not in (400, 422):
+        return False
+    lowered = body_text.lower()
+    keywords = ("unsupported_feature", "response_format", "json_object")
+    return any(kw in lowered for kw in keywords)
+
+
 def _is_parameter_rejection(status_code: int, body_text: str) -> bool:
     if status_code not in (400, 422, 502):
         return False
@@ -139,6 +147,8 @@ class OpenAICompatibleLLMClient:
         self._backoff_seconds = backoff_seconds
         self._max_tokens_ceiling = max_tokens_ceiling
         self._http_client = http_client
+        self._supports_response_format = True
+        self._reasoning_compat_models: set[str] = set()
 
     def resolve_model(self, tier: ModelTier) -> str:
         return self._light_model if tier == "light" else self._strong_model
@@ -279,7 +289,11 @@ class OpenAICompatibleLLMClient:
         url = f"{self._base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self._api_key}"}
 
-        def build_payload(*, reasoning_compat: bool) -> _ChatCompletionPayload:
+        def build_payload(
+            *,
+            reasoning_compat: bool,
+            use_json_mode: bool,
+        ) -> _ChatCompletionPayload:
             payload: _ChatCompletionPayload = {
                 "model": model,
                 "messages": [
@@ -292,29 +306,35 @@ class OpenAICompatibleLLMClient:
             else:
                 payload["temperature"] = temperature
                 payload["max_tokens"] = max_tokens
-            if json_mode:
+            if use_json_mode:
                 payload["response_format"] = {"type": "json_object"}
             return payload
 
         owns_client = self._http_client is None
         client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
-        reasoning_compat = False
-        param_fallback_used = False
         calls = 0
 
         try:
             max_attempts = len(self._backoff_seconds) + 1
-            for attempt in range(max_attempts):
+            attempt = 0
+            compat_probes = 0
+            while attempt < max_attempts:
+                reasoning_compat = model in self._reasoning_compat_models
+                use_json_mode = json_mode and self._supports_response_format
                 calls += 1
                 try:
                     response = await client.post(
                         url,
                         headers=headers,
-                        json=build_payload(reasoning_compat=reasoning_compat),
+                        json=build_payload(
+                            reasoning_compat=reasoning_compat,
+                            use_json_mode=use_json_mode,
+                        ),
                     )
                 except (httpx.TimeoutException, httpx.RequestError) as exc:
                     if attempt < len(self._backoff_seconds):
                         await asyncio.sleep(self._backoff_seconds[attempt])
+                        attempt += 1
                         continue
                     raise LLMClientError(
                         f"LLM 게이트웨이 네트워크/타임아웃 오류: {exc.__class__.__name__}"
@@ -334,49 +354,43 @@ class OpenAICompatibleLLMClient:
                     )
 
                 body_text = response.text[:400]
-                # One-time compatibility fallback when a model rejects temperature/max_tokens
-                if not param_fallback_used and _is_parameter_rejection(
-                    response.status_code, body_text
+
+                # Compatibility fallback 1: gateway does not support response_format=json_object
+                if (
+                    compat_probes < 2
+                    and use_json_mode
+                    and _is_response_format_rejection(response.status_code, body_text)
                 ):
-                    param_fallback_used = True
-                    reasoning_compat = True
+                    compat_probes += 1
+                    self._supports_response_format = False
+                    logger.warning(
+                        "llm_response_format_unsupported_disabling",
+                        model=model,
+                        status_code=response.status_code,
+                    )
+                    continue
+
+                # Compatibility fallback 2: model rejects temperature / max_tokens (reasoning mode)
+                if (
+                    compat_probes < 2
+                    and not reasoning_compat
+                    and _is_parameter_rejection(response.status_code, body_text)
+                ):
+                    compat_probes += 1
+                    self._reasoning_compat_models.add(model)
                     logger.warning(
                         "llm_parameter_fallback_to_reasoning_mode",
                         model=model,
                         status_code=response.status_code,
                     )
-                    # Execute immediate compatibility call without consuming backoff budget
-                    calls += 1
-                    try:
-                        compat_resp = await client.post(
-                            url,
-                            headers=headers,
-                            json=build_payload(reasoning_compat=True),
-                        )
-                    except (httpx.TimeoutException, httpx.RequestError) as exc:
-                        raise LLMClientError(
-                            f"호환 파라미터 폴백 요청 실패: {exc.__class__.__name__}"
-                        ) from exc
-                    if compat_resp.status_code == 200:
-                        data = compat_resp.json()
-                        choice = data["choices"][0]
-                        usage = data.get("usage") or {}
-                        return LLMResponse(
-                            content=str(choice["message"].get("content") or ""),
-                            model=str(data.get("model") or model),
-                            finish_reason=choice.get("finish_reason"),
-                            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-                            completion_tokens=int(usage.get("completion_tokens", 0)),
-                            call_count=calls,
-                        )
-                    response = compat_resp
-                    body_text = response.text[:400]
+                    continue
 
                 if (
                     response.status_code in _RETRYABLE_STATUS_CODES
                     and attempt < len(self._backoff_seconds)
                 ):
                     await asyncio.sleep(self._backoff_seconds[attempt])
+                    attempt += 1
                     continue
 
                 raise LLMClientError(
