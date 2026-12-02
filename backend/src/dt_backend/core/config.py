@@ -1,6 +1,7 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -40,6 +41,9 @@ class Settings(BaseSettings):
     demo_session_ttl_hours: int = 24
     demo_rate_limit_per_hour: int = 10
     demo_rate_limit_per_day: int = 30
+
+    log_format: Literal["json", "console"] = "json"
+    log_level: str = "INFO"
 
     def parsed_cors_origins(self) -> list[str]:
         return [o.strip().rstrip("/") for o in self.cors_allowed_origins.split(",") if o.strip()]

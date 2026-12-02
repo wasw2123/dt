@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypedDict, TypeVar
@@ -73,6 +74,7 @@ class LLMResponse:
     prompt_tokens: int
     completion_tokens: int
     call_count: int = 1
+    latency_ms: int = 0
 
 
 class LLMClient(Protocol):
@@ -209,14 +211,37 @@ class OpenAICompatibleLLMClient:
                 prompt_tokens=resp.prompt_tokens + retry_resp.prompt_tokens,
                 completion_tokens=resp.completion_tokens + retry_resp.completion_tokens,
                 call_count=resp.call_count + retry_resp.call_count,
+                latency_ms=resp.latency_ms + retry_resp.latency_ms,
             )
             if combined.finish_reason == "length":
                 raise LLMClientError(
                     f"max_tokens 상향({bumped_tokens}) 재요청 후에도 응답이 절단되었습니다.",
                     truncated=True,
                 )
+            logger.info(
+                "llm_call_completed",
+                tier=tier,
+                model=combined.model,
+                prompt_tokens=combined.prompt_tokens,
+                completion_tokens=combined.completion_tokens,
+                call_count=combined.call_count,
+                latency_ms=combined.latency_ms,
+                json_mode=json_mode,
+                retried_truncation=True,
+            )
             return combined
 
+        logger.info(
+            "llm_call_completed",
+            tier=tier,
+            model=resp.model,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            call_count=resp.call_count,
+            latency_ms=resp.latency_ms,
+            json_mode=json_mode,
+            retried_truncation=False,
+        )
         return resp
 
     async def complete_structured(
@@ -234,6 +259,7 @@ class OpenAICompatibleLLMClient:
         total_prompt_tokens = 0
         total_completion_tokens = 0
         total_calls = 0
+        total_latency_ms = 0
         last_error = ""
 
         for attempt in range(max_validation_retries + 1):
@@ -248,6 +274,7 @@ class OpenAICompatibleLLMClient:
             total_prompt_tokens += resp.prompt_tokens
             total_completion_tokens += resp.completion_tokens
             total_calls += resp.call_count
+            total_latency_ms += resp.latency_ms
 
             cleaned = strip_json_code_fence(resp.content)
             try:
@@ -260,6 +287,7 @@ class OpenAICompatibleLLMClient:
                     prompt_tokens=total_prompt_tokens,
                     completion_tokens=total_completion_tokens,
                     call_count=total_calls,
+                    latency_ms=total_latency_ms,
                 )
             except (json.JSONDecodeError, ValidationError) as exc:
                 last_error = str(exc)
@@ -317,6 +345,7 @@ class OpenAICompatibleLLMClient:
         owns_client = self._http_client is None
         client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
         calls = 0
+        started = time.perf_counter()
 
         try:
             max_attempts = len(self._backoff_seconds) + 1
@@ -348,6 +377,7 @@ class OpenAICompatibleLLMClient:
                     data = response.json()
                     choice = data["choices"][0]
                     usage = data.get("usage") or {}
+                    elapsed_ms = int((time.perf_counter() - started) * 1000)
                     return LLMResponse(
                         content=str(choice["message"].get("content") or ""),
                         model=str(data.get("model") or model),
@@ -355,6 +385,7 @@ class OpenAICompatibleLLMClient:
                         prompt_tokens=int(usage.get("prompt_tokens", 0)),
                         completion_tokens=int(usage.get("completion_tokens", 0)),
                         call_count=calls,
+                        latency_ms=elapsed_ms,
                     )
 
                 body_text = response.text[:400]

@@ -73,6 +73,7 @@ class TokenUsageDict(TypedDict):
     prompt_tokens: int
     completion_tokens: int
     call_count: int
+    latency_ms: NotRequired[int]
 
 
 class TurnEventDict(TypedDict):

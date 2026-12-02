@@ -134,6 +134,7 @@ def _usage_dict(resp: LLMResponse) -> TokenUsageDict:
         prompt_tokens=resp.prompt_tokens,
         completion_tokens=resp.completion_tokens,
         call_count=resp.call_count,
+        latency_ms=resp.latency_ms,
     )
 
 
@@ -324,6 +325,7 @@ def build_graph_nodes(
         total_prompt_tokens = resp.prompt_tokens
         total_completion_tokens = resp.completion_tokens
         total_calls = resp.call_count
+        total_latency_ms = resp.latency_ms
 
         # PRD 5.2: if model hallucinated all chunk IDs when real docs exist, retry once strictly
         if docs and verified.stripped_hallucinated_ids and not verified.valid_citations:
@@ -344,6 +346,7 @@ def build_graph_nodes(
             total_prompt_tokens += resp_retry.prompt_tokens
             total_completion_tokens += resp_retry.completion_tokens
             total_calls += resp_retry.call_count
+            total_latency_ms += resp_retry.latency_ms
 
         verified_dump: dict[str, object] = verified.model_dump()
         citations_payload: list[dict[str, object]] = [
@@ -361,6 +364,7 @@ def build_graph_nodes(
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
                 call_count=total_calls,
+                latency_ms=total_latency_ms,
             ),
         }
         return {
