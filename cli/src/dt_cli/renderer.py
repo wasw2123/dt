@@ -13,7 +13,7 @@ from dt_cli.api_client import (
     SessionState,
     StudyTurnItem,
 )
-from dt_shared.schemas import IngestResponse, MaskingReport
+from dt_shared.schemas import SERVER_MAX_DIFF_LINES, IngestResponse, MaskingReport
 
 _STATUS_SYMBOLS: dict[str, str] = {
     "pass": "[green]○ pass[/green]",
@@ -72,8 +72,22 @@ def render_ingest_summary(
     if client_report.dropped_by_file_limit:
         dropped_str = ", ".join(escape(p) for p in client_report.dropped_by_file_limit)
         lines.append(f"[bold]파일 상한(10개) 초과 제외:[/bold] {dropped_str}")
+    if client_report.dropped_by_line_limit:
+        dropped_line_str = ", ".join(escape(p) for p in client_report.dropped_by_line_limit)
+        lines.append(f"[yellow]줄 수 상한 초과로 미포함된 파일:[/yellow] {dropped_line_str}")
     if client_report.truncated_lines:
-        lines.append("[yellow]줄 수 상한(300줄) 초과로 핵심 소스 파일 우선 절단됨[/yellow]")
+        trunc_detail = ""
+        if client_report.truncated_files:
+            trunc_list = ", ".join(escape(p) for p in client_report.truncated_files)
+            trunc_detail = f" (부분 절단: {trunc_list})"
+        lines.append(
+            f"[yellow]줄 수 상한({client_report.max_lines_limit}줄) 초과로 "
+            f"파일별 균등 배분 절단됨{trunc_detail}[/yellow]"
+        )
+        lines.append(
+            f"[dim]힌트: --max-lines {SERVER_MAX_DIFF_LINES} 또는 "
+            "--path <파일경로>로 수집 범위를 조정할 수 있습니다.[/dim]"
+        )
 
     console.print(Panel("\n".join(lines), title="수집 등록 완료", border_style="green"))
 

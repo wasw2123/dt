@@ -27,6 +27,11 @@ from dt_cli.renderer import (
     render_turn,
 )
 from dt_shared.sanitizer import mask_secrets_in_text
+from dt_shared.schemas import (
+    DEFAULT_MAX_DIFF_LINES,
+    MIN_DIFF_LINES_LIMIT,
+    SERVER_MAX_DIFF_LINES,
+)
 
 ClientFactory = Callable[[CLIConfig], DTAPIClient]
 PromptFn = Callable[[str], str]
@@ -174,6 +179,8 @@ def _execute_commit(
     *,
     commit_ref: str | None,
     staged: bool,
+    paths: list[str] | None,
+    max_lines: int,
     msg: str | None,
     now: bool,
     api_url: str | None,
@@ -186,6 +193,8 @@ def _execute_commit(
             commit_ref=commit_ref,
             staged=staged,
             user_note=msg,
+            paths=paths,
+            max_lines=max_lines,
         )
     except EmptyDiffInfo as exc:
         console.print(str(exc))
@@ -220,6 +229,7 @@ def _execute_commit(
 def _execute_code(
     *,
     target_spec: str | None,
+    max_lines: int,
     msg: str | None,
     now: bool,
     api_url: str | None,
@@ -231,6 +241,7 @@ def _execute_code(
             cwd=Path.cwd(),
             target_spec=target_spec,
             user_note=msg,
+            max_lines=max_lines,
         )
     except EmptyDiffInfo as exc:
         console.print(str(exc))
@@ -272,6 +283,26 @@ def commit_cmd(
         bool,
         typer.Option("--staged", help="스테이징된 변경분(git diff --cached) 수집"),
     ] = False,
+    path: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--path",
+            "-p",
+            help="수집할 상대 파일/디렉터리 경로 필터 (복수 지정 가능)",
+        ),
+    ] = None,
+    max_lines: Annotated[
+        int,
+        typer.Option(
+            "--max-lines",
+            min=MIN_DIFF_LINES_LIMIT,
+            max=SERVER_MAX_DIFF_LINES,
+            help=(
+                f"수집 diff 최대 줄 수 상한 "
+                f"(기본값: {DEFAULT_MAX_DIFF_LINES}, 최대: {SERVER_MAX_DIFF_LINES})"
+            ),
+        ),
+    ] = DEFAULT_MAX_DIFF_LINES,
     msg: Annotated[
         str | None,
         typer.Option("--msg", "-m", help="학습 초점 메모 (우선순위 100 부여)"),
@@ -287,6 +318,8 @@ def commit_cmd(
     _execute_commit(
         commit_ref=commit_ref,
         staged=staged,
+        paths=path,
+        max_lines=max_lines,
         msg=msg,
         now=now,
         api_url=api_url,
@@ -300,6 +333,18 @@ def code_cmd(
         str | None,
         typer.Argument(help="파일 경로 또는 파일경로:시작-끝줄 (생략 시 워킹 트리 diff)"),
     ] = None,
+    max_lines: Annotated[
+        int,
+        typer.Option(
+            "--max-lines",
+            min=MIN_DIFF_LINES_LIMIT,
+            max=SERVER_MAX_DIFF_LINES,
+            help=(
+                f"수집 코드/diff 최대 줄 수 상한 "
+                f"(기본값: {DEFAULT_MAX_DIFF_LINES}, 최대: {SERVER_MAX_DIFF_LINES})"
+            ),
+        ),
+    ] = DEFAULT_MAX_DIFF_LINES,
     msg: Annotated[
         str | None,
         typer.Option("--msg", "-m", help="학습 초점 메모 (우선순위 100 부여)"),
@@ -314,6 +359,7 @@ def code_cmd(
     """지정 파일/줄 범위 코드 또는 워킹 트리 diff를 로컬 마스킹 후 등록합니다."""
     _execute_code(
         target_spec=target_spec,
+        max_lines=max_lines,
         msg=msg,
         now=now,
         api_url=api_url,

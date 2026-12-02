@@ -573,3 +573,137 @@ def test_dt_list_status_and_interactive_study_reveal_masking_and_quit(
     )
     assert res_interrupt.exit_code == 0
     assert f"dt study {item_id}" in res_interrupt.output
+
+
+def test_dt_commit_path_filter_max_lines_and_pathspec_security(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --path filtering, path-scoped commit_sha separation, --max-lines, and security."""
+    repo = _init_temp_git_repo(tmp_path / "multi_file_repo")
+    (repo / "src").mkdir()
+    (repo / "src" / "alpha.py").write_text(
+        "\n".join(f"alpha_{i} = {i}" for i in range(90)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "beta.py").write_text(
+        "\n".join(f"beta_{i} = {i}" for i in range(90)) + "\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add alpha and beta")
+    monkeypatch.chdir(repo)
+
+    captured_payloads: list[dict[str, object]] = []
+
+    def _capture_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "ingested_item_id": str(uuid.uuid4()),
+                "already_ingested": False,
+                "queue_status": "pending",
+                "priority_score": 60,
+                "skip_reason": None,
+                "extracted_concepts": [],
+                "masking_report": {"masked_secret_count": 0},
+            },
+        )
+
+    _install_mock_client(monkeypatch, httpx.MockTransport(_capture_handler))
+
+    # 1) Full commit with --max-lines 80 -> fair-share keeps BOTH alpha.py and beta.py
+    res_capped = runner.invoke(
+        cli_main.app,
+        [
+            "commit",
+            "--max-lines",
+            "80",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_tok",
+        ],
+    )
+    assert res_capped.exit_code == 0, res_capped.output
+    assert "줄 수 상한(80줄)" in res_capped.output
+    assert "--max-lines 2000" in res_capped.output
+    assert len(captured_payloads) == 1
+    full_sha = str(captured_payloads[0]["commit_sha"])
+    full_diff = str(captured_payloads[0]["diff_text"])
+    assert "diff --git a/src/alpha.py" in full_diff
+    assert "diff --git a/src/beta.py" in full_diff
+    assert len(full_diff.splitlines()) <= 80
+
+    # 2) Path-filtered commit (--path src/beta.py) -> includes only beta.py and distinct scoped SHA
+    res_beta = runner.invoke(
+        cli_main.app,
+        [
+            "commit",
+            "--path",
+            "src/beta.py",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_tok",
+        ],
+    )
+    assert res_beta.exit_code == 0, res_beta.output
+    assert len(captured_payloads) == 2
+    beta_sha = str(captured_payloads[1]["commit_sha"])
+    beta_diff = str(captured_payloads[1]["diff_text"])
+    assert beta_sha != full_sha
+    assert beta_sha.startswith(f"{full_sha[:40]}-p-")
+    assert "diff --git a/src/beta.py" in beta_diff
+    assert "diff --git a/src/alpha.py" not in beta_diff
+    assert "[paths: src/beta.py]" in str(captured_payloads[1]["commit_message"])
+
+    # 3) Repeating same --path produces deterministic identical commit_sha (idempotent!)
+    res_beta_again = runner.invoke(
+        cli_main.app,
+        [
+            "commit",
+            "-p",
+            "./src/beta.py",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_tok",
+        ],
+    )
+    assert res_beta_again.exit_code == 0, res_beta_again.output
+    assert str(captured_payloads[2]["commit_sha"]) == beta_sha
+
+    # 4) Security negative tests: option injection, magic pathspec, traversal, absolute, .env
+    for bad_path in ("--output=/tmp/x", ":(icase)src", "../secret.py", "/etc/passwd", ".env"):
+        res_bad = runner.invoke(
+            cli_main.app,
+            [
+                "commit",
+                "--path",
+                bad_path,
+                "--api-url",
+                "http://test",
+                "--token",
+                "dt_live_tok",
+            ],
+        )
+        assert res_bad.exit_code != 0, f"Expected failure for {bad_path!r}"
+
+    # 5) Out-of-bounds --max-lines rejected by CLI option validator
+    res_too_high = runner.invoke(
+        cli_main.app,
+        [
+            "commit",
+            "--max-lines",
+            "5000",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_tok",
+        ],
+    )
+    assert res_too_high.exit_code != 0
+    assert len(captured_payloads) == 3  # None of the invalid invocations hit the network
