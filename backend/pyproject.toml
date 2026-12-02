@@ -24,6 +24,8 @@ dependencies = [
     "psycopg[binary,pool]>=3.2.3",
     "argon2-cffi>=23.1.0",
     "structlog>=24.4.0",
+    "celery[redis]>=5.4.0",
+    "redis>=5.2.0",
 ]
 
 [tool.hatch.build.targets.wheel]

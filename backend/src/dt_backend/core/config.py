@@ -31,6 +31,19 @@ class Settings(BaseSettings):
     embedding_model: str = "bge-m3"
     embedding_dimension: int = 1024
 
+    github_webhook_secret: str = ""
+    github_api_token: str = ""
+    github_webhook_owner_email: str = "owner@deep-teaching.local"
+
+    cors_allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    cookie_secure: bool = False
+    demo_session_ttl_hours: int = 24
+    demo_rate_limit_per_hour: int = 10
+    demo_rate_limit_per_day: int = 30
+
+    def parsed_cors_origins(self) -> list[str]:
+        return [o.strip().rstrip("/") for o in self.cors_allowed_origins.split(",") if o.strip()]
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

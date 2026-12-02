@@ -11,6 +11,7 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
+from dt_cli import config as cli_config
 from dt_cli import main as cli_main
 from dt_cli.api_client import DTAPIClient
 from dt_cli.config import CLIConfig, CLIConfigError, load_cli_config
@@ -18,6 +19,12 @@ from dt_cli.git_collector import CollectorError, validate_git_ref
 from dt_shared.sanitizer import sanitize_diff
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_default_config_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent CLI unit tests from ever reading the developer's real ~/.config/dt/config.toml."""
+    monkeypatch.setattr(cli_config, "DEFAULT_CONFIG_PATH", tmp_path / "isolated-config.toml")
 
 
 def _git(repo: Path, *args: str) -> str:
