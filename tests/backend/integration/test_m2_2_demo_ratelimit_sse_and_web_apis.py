@@ -13,9 +13,9 @@ from sqlalchemy import select, text
 
 from dt_backend.core.config import Settings
 from dt_backend.core.database import build_engine, build_session_factory
-from dt_backend.core.security import hash_password
+from dt_backend.core.security import hash_api_token, hash_password
 from dt_backend.main import create_app
-from dt_backend.models import Concept, IngestedItem, User
+from dt_backend.models import ApiToken, Concept, IngestedItem, User
 from dt_backend.seeds.loader import load_all_seeds
 from dt_backend.services.embedding_client import OllamaEmbeddingClient
 from dt_backend.services.llm_client import MockLLMClient
@@ -62,6 +62,14 @@ class _StubGitHubFetcher:
 
     async def fetch_commit_diff(self, repo_name: str, commit_sha: str) -> str:
         self.calls.append((repo_name, commit_sha))
+        if commit_sha == "000010c0":
+            return (
+                "diff --git a/uv.lock b/uv.lock\n"
+                "--- a/uv.lock\n"
+                "+++ b/uv.lock\n"
+                "@@ -1,1 +1,2 @@\n"
+                '+package = "lock-only-change"\n'
+            )
         if commit_sha == "deadbeef99":
             # ~260 KiB diff (> MAX_DIFF_CHARS=200_000): lockfile must be stripped pre-validation!
             lock_lines = "\n".join(
@@ -427,10 +435,30 @@ async def test_m2_2_demo_isolation_csrf_ratelimit_web_ingest_history_and_sse() -
                 assert "package-entry-0" not in large_diff_db
                 assert "sk-largecommitsecret1234567890ab" not in large_diff_db
                 assert "app/cors_large.py" in large_diff_db
+                large_report = large_detail.json()["masking_report"]
+                assert large_report["excluded_files"] == ["uv.lock"]
+                assert large_report["masked_secret_count"] >= 1
 
-                # Logout revokes the web session cookie in DB
+                # Excluded-only GitHub commit URL (uv.lock only) -> clean 400 (NOT 500!)
+                lock_only_res = await owner_cli.post(
+                    "/api/v1/ingest/web",
+                    headers=allowed_origin,
+                    json={"github_commit_url": "https://github.com/wasw2123/demo/commit/000010c0"},
+                )
+                assert lock_only_res.status_code == 400
+
+                # Logout revokes the web session cookie in DB; verify server-side expires_at was set
                 saved_web_cookie = owner_cli.cookies.get("dt_session")
                 assert saved_web_cookie is not None
+                async with session_factory() as tok_db:
+                    web_tok_row = await tok_db.scalar(
+                        select(ApiToken).where(
+                            ApiToken.token_hash == hash_api_token(saved_web_cookie)
+                        )
+                    )
+                    assert web_tok_row is not None
+                    assert web_tok_row.expires_at is not None
+                    assert web_tok_row.expires_at > web_tok_row.created_at
                 logout_res = await owner_cli.post(
                     "/api/v1/auth/logout",
                     headers=allowed_origin,
