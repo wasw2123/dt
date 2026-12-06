@@ -48,6 +48,12 @@ class IngestedItem(Base):
             text("priority_score DESC"),
             text("created_at DESC"),
         ),
+        Index(
+            "ix_ingested_extracted_concepts_gin",
+            "extracted_concepts",
+            postgresql_using="gin",
+            postgresql_ops={"extracted_concepts": "jsonb_path_ops"},
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

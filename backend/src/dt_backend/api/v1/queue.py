@@ -1,7 +1,7 @@
 """FastAPI router for prioritized study queue listing and item diff detail (`/api/v1/queue`)."""
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -193,4 +193,137 @@ async def get_queue_item_detail(
         created_at=row.created_at,
         sanitized_diff=row.sanitized_diff,
         file_contexts=contexts,
+    )
+
+
+@router.post("/{item_id}/skip", response_model=QueueItemSummary)
+async def skip_queue_item(
+    item_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> QueueItemSummary:
+    """Manually skip a pending or in-progress queue item (abandoning any active session)."""
+    row = await db.scalar(
+        select(IngestedItem)
+        .where(
+            IngestedItem.id == item_id,
+            IngestedItem.user_id == current_user.id,
+        )
+        .with_for_update()
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="해당 학습 항목을 찾을 수 없습니다.",
+        )
+    if row.queue_status == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="이미 완료된 학습 항목은 스킵할 수 없습니다.",
+        )
+
+    now = datetime.now(UTC)
+    active_sessions = (
+        await db.scalars(
+            select(StudySession).where(
+                StudySession.user_id == current_user.id,
+                StudySession.ingested_item_id == row.id,
+                StudySession.status == "active",
+            )
+        )
+    ).all()
+    for active_sess in active_sessions:
+        active_sess.status = "abandoned"
+        active_sess.completed_at = now
+
+    row.queue_status = "skipped"
+    row.skip_reason = "manual_skip"
+    await db.commit()
+    await db.refresh(row)
+
+    latest_session = await db.scalar(
+        select(StudySession.id)
+        .where(
+            StudySession.user_id == current_user.id,
+            StudySession.ingested_item_id == row.id,
+        )
+        .order_by(StudySession.started_at.desc())
+        .limit(1)
+    )
+    return QueueItemSummary(
+        id=row.id,
+        source_type=row.source_type,
+        repo_name=row.repo_name,
+        commit_sha=row.commit_sha,
+        commit_message=row.commit_message,
+        user_note=row.user_note,
+        queue_status=row.queue_status,
+        priority_score=row.priority_score,
+        skip_reason=row.skip_reason,
+        extracted_concepts=_parse_extracted_briefs(row),
+        masking_report=MaskingReport.model_validate(row.masking_report or {}),
+        latest_session_id=latest_session,
+        created_at=row.created_at,
+    )
+
+
+@router.post("/{item_id}/restore", response_model=QueueItemSummary)
+async def restore_queue_item(
+    item_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> QueueItemSummary:
+    """Restore a skipped queue item back to pending if it has analyzable extracted concepts."""
+    row = await db.scalar(
+        select(IngestedItem)
+        .where(
+            IngestedItem.id == item_id,
+            IngestedItem.user_id == current_user.id,
+        )
+        .with_for_update()
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="해당 학습 항목을 찾을 수 없습니다.",
+        )
+    if row.queue_status != "skipped":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="스킵 상태인 항목만 대기열로 복원할 수 있습니다.",
+        )
+    if not row.extracted_concepts:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="추출된 학습 개념이 없는 자동 스킵 항목은 복원할 수 없습니다.",
+        )
+
+    row.queue_status = "pending"
+    row.skip_reason = None
+    await db.commit()
+    await db.refresh(row)
+
+    latest_session = await db.scalar(
+        select(StudySession.id)
+        .where(
+            StudySession.user_id == current_user.id,
+            StudySession.ingested_item_id == row.id,
+        )
+        .order_by(StudySession.started_at.desc())
+        .limit(1)
+    )
+    return QueueItemSummary(
+        id=row.id,
+        source_type=row.source_type,
+        repo_name=row.repo_name,
+        commit_sha=row.commit_sha,
+        commit_message=row.commit_message,
+        user_note=row.user_note,
+        queue_status=row.queue_status,
+        priority_score=row.priority_score,
+        skip_reason=row.skip_reason,
+        extracted_concepts=_parse_extracted_briefs(row),
+        masking_report=MaskingReport.model_validate(row.masking_report or {}),
+        latest_session_id=latest_session,
+        created_at=row.created_at,
     )

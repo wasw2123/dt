@@ -19,6 +19,7 @@ from dt_backend.graph.state import (
     UserResumeInput,
     verify_rubric_citations,
 )
+from dt_backend.graph.streaming import emit_stream_event, is_stream_active
 from dt_backend.services.llm_client import LLMClient, LLMResponse
 
 DocFetcherFn = Callable[
@@ -170,8 +171,50 @@ def build_graph_nodes(
             "last_rubric": None,
         }
 
+    async def _complete_with_optional_stream(
+        *,
+        turn_type: str,
+        concept_id: str,
+        system_prompt: str,
+        user_prompt: str,
+        tier: Literal["light", "strong"],
+        temperature: float,
+        max_tokens: int,
+    ) -> LLMResponse:
+        if not is_stream_active():
+            return await llm.complete(
+                system_prompt,
+                user_prompt,
+                tier=tier,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+        async def _on_delta(chunk: str) -> None:
+            await emit_stream_event(
+                "delta",
+                {
+                    "turn_type": turn_type,
+                    "concept_id": concept_id,
+                    "chunk": chunk,
+                },
+            )
+
+        return await llm.stream_complete(
+            system_prompt,
+            user_prompt,
+            tier=tier,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_delta=_on_delta,
+        )
+
     async def brief_explain(state: StudyState) -> dict[str, object]:
         concept = _current_concept(state)
+        await emit_stream_event(
+            "stage",
+            {"stage": "brief_explain", "message": "핵심 원리 요약 생성 중..."},
+        )
         docs_text = _format_docs_for_prompt(state["retrieved_docs"])
         prompt = build_fenced_user_prompt(
             f"[목표 개념]\n{concept['name']} ({concept['slug']}): {concept['summary']}\n\n"
@@ -183,9 +226,11 @@ def build_graph_nodes(
                 "diff_context": _concept_diff_context(state),
             },
         )
-        resp = await llm.complete(
-            _BRIEF_EXPLAIN_SYSTEM,
-            prompt,
+        resp = await _complete_with_optional_stream(
+            turn_type="brief_explain",
+            concept_id=concept["concept_id"],
+            system_prompt=_BRIEF_EXPLAIN_SYSTEM,
+            user_prompt=prompt,
             tier="light",
             temperature=0.2,
             max_tokens=700,
@@ -204,6 +249,10 @@ def build_graph_nodes(
     async def generate_question(state: StudyState) -> dict[str, object]:
         concept = _current_concept(state)
         level = state["drilldown_level"]
+        await emit_stream_event(
+            "stage",
+            {"stage": "question", "message": "확인 질문 생성 중..."},
+        )
         docs_text = _format_docs_for_prompt(state["retrieved_docs"])
 
         if level == 0:
@@ -235,9 +284,11 @@ def build_graph_nodes(
             f"[공식 문서 근거]\n{docs_text}",
             untrusted,
         )
-        resp = await llm.complete(
-            _QUESTION_SYSTEM,
-            prompt,
+        resp = await _complete_with_optional_stream(
+            turn_type="question",
+            concept_id=concept["concept_id"],
+            system_prompt=_QUESTION_SYSTEM,
+            user_prompt=prompt,
             tier="light",
             temperature=0.2,
             max_tokens=500,
@@ -300,6 +351,10 @@ def build_graph_nodes(
 
     async def grade_answer(state: StudyState) -> dict[str, object]:
         concept = _current_concept(state)
+        await emit_stream_event(
+            "stage",
+            {"stage": "grading", "message": "답변 채점 및 공식 문서 출처 검증 중..."},
+        )
         docs = state["retrieved_docs"]
         docs_text = _format_docs_for_prompt(docs)
         valid_id_list = [d["chunk_id"] for d in docs]
@@ -374,6 +429,10 @@ def build_graph_nodes(
 
     async def deep_explain_code(state: StudyState) -> dict[str, object]:
         concept = _current_concept(state)
+        await emit_stream_event(
+            "stage",
+            {"stage": "deep_explain_code", "message": "1차 심화 — 코드 맥락 상세 해설 생성 중..."},
+        )
         docs_text = _format_docs_for_prompt(state["retrieved_docs"])
         rubric_info = state["last_rubric"] or {}
         prompt = build_fenced_user_prompt(
@@ -391,9 +450,11 @@ def build_graph_nodes(
                 "diff_context": _concept_diff_context(state),
             },
         )
-        resp = await llm.complete(
-            _DEEP_CODE_SYSTEM,
-            prompt,
+        resp = await _complete_with_optional_stream(
+            turn_type="deep_explain_code",
+            concept_id=concept["concept_id"],
+            system_prompt=_DEEP_CODE_SYSTEM,
+            user_prompt=prompt,
             tier="strong",
             temperature=0.2,
             max_tokens=3000,
@@ -415,6 +476,13 @@ def build_graph_nodes(
 
     async def deep_explain_fundamental(state: StudyState) -> dict[str, object]:
         concept = _current_concept(state)
+        await emit_stream_event(
+            "stage",
+            {
+                "stage": "deep_explain_fundamental",
+                "message": "2차 심화 — 선행 기본기 원리 분해 해설 생성 중...",
+            },
+        )
         docs_text = _format_docs_for_prompt(state["retrieved_docs"])
         prereq_text = "\n".join(f"- {s}" for s in concept["prerequisite_summaries"]) or "(없음)"
         rubric_info = state["last_rubric"] or {}
@@ -432,9 +500,11 @@ def build_graph_nodes(
                 "diff_context": _concept_diff_context(state),
             },
         )
-        resp = await llm.complete(
-            _DEEP_FUNDAMENTAL_SYSTEM,
-            prompt,
+        resp = await _complete_with_optional_stream(
+            turn_type="deep_explain_fundamental",
+            concept_id=concept["concept_id"],
+            system_prompt=_DEEP_FUNDAMENTAL_SYSTEM,
+            user_prompt=prompt,
             tier="strong",
             temperature=0.2,
             max_tokens=3200,

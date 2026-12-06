@@ -55,6 +55,26 @@ class LogoutResponse(BaseModel):
     status: str
 
 
+class CreateApiTokenRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    expires_in_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class ApiTokenSummary(BaseModel):
+    id: uuid.UUID
+    name: str
+    token_prefix: str
+    last_used_at: datetime | None
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+    is_current: bool = False
+
+
+class CreatedApiTokenResponse(ApiTokenSummary):
+    api_token: str
+
+
 def _set_session_cookie(
     response: Response,
     *,
@@ -264,3 +284,135 @@ async def logout_session(
 
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return LogoutResponse(status="logged_out")
+
+
+def _require_non_demo_owner(user: User) -> None:
+    if user.is_demo:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="비로그인 데모 계정은 Personal API Token 관리 기능을 사용할 수 없습니다.",
+        )
+
+
+@router.get("/tokens", response_model=list[ApiTokenSummary])
+async def list_api_tokens(
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[ApiTokenSummary]:
+    """List Personal API Tokens and web sessions owned by the current non-demo user."""
+    _require_non_demo_owner(current_user)
+    raw_token, _ = extract_raw_session_token(request, credentials)
+    current_hash = hash_api_token(raw_token) if raw_token else None
+
+    rows = (
+        await db.scalars(
+            select(ApiToken)
+            .where(ApiToken.user_id == current_user.id)
+            .order_by(ApiToken.created_at.desc())
+            .limit(100)
+        )
+    ).all()
+    return [
+        ApiTokenSummary(
+            id=row.id,
+            name=row.name,
+            token_prefix=row.token_prefix,
+            last_used_at=row.last_used_at,
+            expires_at=row.expires_at,
+            revoked_at=row.revoked_at,
+            created_at=row.created_at,
+            is_current=(current_hash is not None and row.token_hash == current_hash),
+        )
+        for row in rows
+    ]
+
+
+@router.post(
+    "/tokens",
+    response_model=CreatedApiTokenResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_api_token(
+    payload: CreateApiTokenRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> CreatedApiTokenResponse:
+    """Issue a new Personal API Token for the authenticated non-demo user (shown once)."""
+    _require_non_demo_owner(current_user)
+    cleaned_name = payload.name.strip()
+    if not cleaned_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="토큰 이름은 공백일 수 없습니다.",
+        )
+
+    now = datetime.now(UTC)
+    expires_at = (
+        now + timedelta(days=payload.expires_in_days)
+        if payload.expires_in_days is not None
+        else None
+    )
+    raw_token, prefix, token_hash = generate_api_token()
+    tok = ApiToken(
+        user_id=current_user.id,
+        name=cleaned_name,
+        token_prefix=prefix,
+        token_hash=token_hash,
+        expires_at=expires_at,
+    )
+    db.add(tok)
+    await db.commit()
+    await db.refresh(tok)
+    return CreatedApiTokenResponse(
+        id=tok.id,
+        name=tok.name,
+        token_prefix=tok.token_prefix,
+        last_used_at=tok.last_used_at,
+        expires_at=tok.expires_at,
+        revoked_at=tok.revoked_at,
+        created_at=tok.created_at,
+        is_current=False,
+        api_token=raw_token,
+    )
+
+
+@router.delete("/tokens/{token_id}", response_model=ApiTokenSummary)
+async def revoke_api_token(
+    token_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ApiTokenSummary:
+    """Revoke an owned API token (`404` for other users' tokens to prevent IDOR)."""
+    _require_non_demo_owner(current_user)
+    tok = await db.scalar(
+        select(ApiToken).where(
+            ApiToken.id == token_id,
+            ApiToken.user_id == current_user.id,
+        )
+    )
+    if tok is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="해당 API 토큰을 찾을 수 없습니다.",
+        )
+    if tok.revoked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="이미 폐기된 API 토큰입니다.",
+        )
+
+    tok.revoked_at = datetime.now(UTC)
+    await db.commit()
+    await db.refresh(tok)
+    return ApiTokenSummary(
+        id=tok.id,
+        name=tok.name,
+        token_prefix=tok.token_prefix,
+        last_used_at=tok.last_used_at,
+        expires_at=tok.expires_at,
+        revoked_at=tok.revoked_at,
+        created_at=tok.created_at,
+        is_current=False,
+    )

@@ -55,6 +55,7 @@ class SessionConceptSummary(BaseModel):
     domain: str
     name: str
     current_status: MasteryStatusLiteral
+    code_evidence: str = ""
 
 
 class StudyTurnResponse(BaseModel):
@@ -311,6 +312,57 @@ class StudySessionService:
             session_id=session_id,
             action="reveal",
             answer_text=None,
+        )
+
+    async def abandon_session(
+        self,
+        db: AsyncSession,
+        user: User,
+        session_id: uuid.UUID,
+    ) -> SessionStateResponse:
+        """Abandon an active session and revert its parent queue item back to pending."""
+        try:
+            session = await db.scalar(
+                select(StudySession)
+                .where(
+                    StudySession.id == session_id,
+                    StudySession.user_id == user.id,
+                )
+                .with_for_update(nowait=True)
+            )
+        except DBAPIError as exc:
+            if _is_lock_not_available(exc):
+                raise SessionConflictError(
+                    "이미 처리 중인 요청이 있습니다. 잠시 후 다시 시도하세요."
+                ) from exc
+            raise
+
+        if session is None:
+            raise SessionNotFoundError("해당 학습 세션을 찾을 수 없습니다.")
+        if session.status != "active":
+            raise SessionConflictError("진행 중인 학습 세션만 중단할 수 있습니다.")
+
+        now = datetime.now(UTC)
+        session.status = "abandoned"
+        session.completed_at = now
+
+        parent_item = await db.scalar(
+            select(IngestedItem).where(
+                IngestedItem.id == session.ingested_item_id,
+                IngestedItem.user_id == user.id,
+            )
+        )
+        if parent_item is not None and parent_item.queue_status == "in_progress":
+            parent_item.queue_status = "pending"
+
+        await db.commit()
+        await db.refresh(session)
+        return await self._build_response(
+            db,
+            session,
+            user.id,
+            resumed=False,
+            new_turn_ids=set(),
         )
 
     async def _resume_session(
@@ -631,6 +683,22 @@ class StudySessionService:
                 ).all()
             }
 
+        parent_item = await db.scalar(
+            select(IngestedItem).where(
+                IngestedItem.id == session.ingested_item_id,
+                IngestedItem.user_id == user_id,
+            )
+        )
+        evidence_by_cid: dict[uuid.UUID, str] = {}
+        if parent_item is not None:
+            for entry in parent_item.extracted_concepts or []:
+                raw_cid = entry.get("concept_id")
+                if isinstance(raw_cid, str):
+                    try:
+                        evidence_by_cid[uuid.UUID(raw_cid)] = str(entry.get("code_evidence") or "")
+                    except ValueError:
+                        continue
+
         target_summaries = [
             SessionConceptSummary(
                 concept_id=cid,
@@ -640,6 +708,7 @@ class StudySessionService:
                 current_status=_normalize_mastery_status(
                     masteries_by_id[cid].status if cid in masteries_by_id else None
                 ),
+                code_evidence=evidence_by_cid.get(cid, ""),
             )
             for cid in target_uuids
             if cid in concepts_by_id
