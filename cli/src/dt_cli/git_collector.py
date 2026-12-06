@@ -25,6 +25,8 @@ from dt_shared.sanitizer import (
 from dt_shared.schemas import (
     DEFAULT_MAX_DIFF_LINES,
     MAX_CONTEXT_SNIPPETS,
+    MAX_DIFF_CHARS,
+    MAX_SNIPPET_CHARS,
     MIN_DIFF_LINES_LIMIT,
     SERVER_MAX_DIFF_LINES,
     CodeIngestRequest,
@@ -37,6 +39,7 @@ _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@+-]+$")
 _LINE_RANGE_RE = re.compile(r"^(?P<path>.+?):(?P<start>\d+)-(?P<end>\d+)$")
 _SSH_REMOTE_RE = re.compile(r"^[^@]+@[^:]+:(?P<path>.+)$")
 _BINARY_SNIFF_BYTES = 8192
+_MAX_LOCAL_FILE_BYTES = 5 * 1024 * 1024
 _MAX_PATH_FILTERS = 20
 _MAX_PATH_FILTER_LEN = 256
 
@@ -87,6 +90,23 @@ def validate_max_lines(max_lines: int) -> int:
             f"{max_lines}"
         )
     return max_lines
+
+
+def _cap_payload_chars(text: str, report: MaskingReport) -> tuple[str, MaskingReport]:
+    """Ensure sanitized text fits within API MAX_DIFF_CHARS cleanly without ValidationError."""
+    if len(text) <= MAX_DIFF_CHARS:
+        return text, report
+    cut = text[:MAX_DIFF_CHARS]
+    last_nl = cut.rfind("\n")
+    if last_nl > MAX_DIFF_CHARS // 2:
+        cut = cut[:last_nl]
+    updated_report = report.model_copy(
+        update={
+            "truncated_lines": True,
+            "final_line_count": len(cut.splitlines()),
+        }
+    )
+    return cut, updated_report
 
 
 def validate_git_pathspec(raw_path: str, *, cwd: Path, repo_root: Path) -> str:
@@ -303,6 +323,7 @@ def prepare_commit_ingest(
         raw_diff,
         policy=SanitizePolicy(max_lines=validated_max_lines),
     )
+    sanitized_diff, report = _cap_payload_chars(sanitized_diff, report)
     if not sanitized_diff.strip():
         if report.excluded_files:
             raise ExcludedOnlyError(
@@ -395,6 +416,7 @@ def prepare_code_ingest(
             raw_diff,
             policy=SanitizePolicy(max_lines=validated_max_lines),
         )
+        sanitized_diff, report = _cap_payload_chars(sanitized_diff, report)
         if not sanitized_diff.strip():
             if report.excluded_files:
                 raise ExcludedOnlyError(
@@ -441,6 +463,11 @@ def prepare_code_ingest(
     if not resolved.is_file():
         raise CollectorError(f"파일을 찾을 수 없습니다: {path_str}")
 
+    if resolved.stat().st_size > _MAX_LOCAL_FILE_BYTES:
+        raise CollectorError(
+            f"파일 크기가 허용 상한(5MB)을 초과합니다: {path_str}"
+        )
+
     raw_bytes = resolved.read_bytes()
     if b"\x00" in raw_bytes[:_BINARY_SNIFF_BYTES]:
         raise CollectorError(f"바이너리 파일은 분석할 수 없습니다: {path_str}")
@@ -475,19 +502,21 @@ def prepare_code_ingest(
         file_path=display_path,
         policy=SanitizePolicy(max_lines=validated_max_lines),
     )
+    sanitized_code, report = _cap_payload_chars(sanitized_code, report)
     if not sanitized_code.strip():
         raise ExcludedOnlyError(
             f"민감/제외 대상 파일({display_path})은 전송할 수 없습니다.",
             excluded_files=list(report.excluded_files) or [display_path],
         )
 
+    snippet_content = sanitized_code[:MAX_SNIPPET_CHARS]
     snippet = FileContextSnippet(
         file_path=display_path,
         language=detect_language(display_path),
         symbol_name=None,
         start_line=snippet_start,
         end_line=max(snippet_start, min(snippet_end, snippet_start + report.final_line_count - 1)),
-        content=sanitized_code,
+        content=snippet_content,
     )
 
     repo_name_opt: str | None = None

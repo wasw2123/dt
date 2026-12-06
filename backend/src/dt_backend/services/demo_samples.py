@@ -152,6 +152,7 @@ async def provision_demo_workspace(
             name="demo-web-session",
             token_prefix=token_prefix,
             token_hash=token_hash,
+            expires_at=demo_user.expires_at,
         )
     )
 

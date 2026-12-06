@@ -52,6 +52,7 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
     raw_token, prefix, token_hash = generate_api_token()
     revoked_raw, revoked_prefix, revoked_hash = generate_api_token()
     expired_raw, expired_prefix, expired_hash = generate_api_token()
+    expired_tok_raw, expired_tok_prefix, expired_tok_hash = generate_api_token()
 
     async with session_factory() as db:
         await db.execute(text("TRUNCATE TABLE users RESTART IDENTITY CASCADE"))
@@ -83,6 +84,15 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
         )
         db.add(
             ApiToken(
+                user_id=user.id,
+                name="expired-web-session",
+                token_prefix=expired_tok_prefix,
+                token_hash=expired_tok_hash,
+                expires_at=datetime.now(UTC) - timedelta(minutes=1),
+            )
+        )
+        db.add(
+            ApiToken(
                 user_id=expired_user.id,
                 name="expired-demo",
                 token_prefix=expired_prefix,
@@ -99,7 +109,7 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
                 assert health_res.status_code == 200
                 assert health_res.headers["X-Content-Type-Options"] == "nosniff"
                 assert health_res.headers["X-Frame-Options"] == "DENY"
-                assert health_res.headers["Referrer-Policy"] == "no-referrer"
+                assert health_res.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
                 assert len(health_res.headers["X-Request-ID"]) == 32
                 assert health_res.json() == {
                     "status": "ok",
@@ -120,6 +130,11 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
                         "/api/v1/me", headers={"Authorization": f"Bearer {expired_raw}"}
                     )
                 ).status_code == 401
+                assert (
+                    await client.get(
+                        "/api/v1/me", headers={"Authorization": f"Bearer {expired_tok_raw}"}
+                    )
+                ).status_code == 401
 
                 me_res = await client.get(
                     "/api/v1/me", headers={"Authorization": f"Bearer {raw_token}"}
@@ -136,8 +151,12 @@ async def test_health_and_api_token_auth_boundary(migrated_test_db_url: str) -> 
             revoked_tok = await db.scalar(
                 select(ApiToken).where(ApiToken.token_hash == revoked_hash)
             )
+            expired_tok = await db.scalar(
+                select(ApiToken).where(ApiToken.token_hash == expired_tok_hash)
+            )
             assert active_tok is not None and active_tok.last_used_at is not None
             assert revoked_tok is not None and revoked_tok.last_used_at is None
+            assert expired_tok is not None and expired_tok.last_used_at is None
     finally:
         await engine.dispose()
 

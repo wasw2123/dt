@@ -369,6 +369,14 @@ async def test_m2_1_webhook_hmac_redis_queue_two_stage_filter_and_demo_cleanup()
                         "+    data = r.json()\n"
                         "+    return data\n"
                     ),
+                    # Commit F: excluded-only commit (uv.lock only) -> clean skip, zero LLM calls
+                    "6666666f": (
+                        "diff --git a/uv.lock b/uv.lock\n"
+                        "--- a/uv.lock\n"
+                        "+++ b/uv.lock\n"
+                        "@@ -1,1 +1,3 @@\n"
+                        '+package = "dependabot-bump"\n'
+                    ),
                 }
                 fetcher = _MapCommitFetcher(diffs)
 
@@ -517,6 +525,30 @@ async def test_m2_1_webhook_hmac_redis_queue_two_stage_filter_and_demo_cleanup()
                     assert "lock-pkg-0" not in stored_e.sanitized_diff
                     assert "sk-largelocksecret1234567890abcd" not in stored_e.sanitized_diff
                     assert "fetch_large" in stored_e.sanitized_diff
+                    # Verify pre-sanitization did NOT erase masking_report audit fidelity
+                    assert stored_e.masking_report.get("excluded_files") == ["uv.lock"]
+                    assert int(stored_e.masking_report.get("masked_secret_count") or 0) >= 1
+
+                    # Commit F (excluded-only uv.lock): cleanly skipped without ValidationError
+                    llm_calls_before_f = len(mock_llm.calls)
+                    res_f = await ingest_webhook_commit_async(
+                        db=db,
+                        llm=mock_llm,
+                        embedder=embedder,
+                        fetcher=fetcher,
+                        owner_email=owner_email,
+                        repo_name="wasw2123/03-deep_teaching",
+                        commit_sha="6666666f",
+                        commit_message="chore(deps): bump uv.lock only",
+                    )
+                    assert res_f.status == "skipped"
+                    assert res_f.skip_reason == "empty_or_excluded_only"
+                    assert len(mock_llm.calls) == llm_calls_before_f
+                    stored_f = await db.scalar(
+                        select(IngestedItem).where(IngestedItem.commit_sha == "6666666f")
+                    )
+                    assert stored_f is not None
+                    assert stored_f.masking_report.get("excluded_files") == ["uv.lock"]
 
         # ----------------------------------------------------------------------
         # 3. Expired Demo User Cleanup Task (`ON DELETE CASCADE` verified)

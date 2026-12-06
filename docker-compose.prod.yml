@@ -80,6 +80,7 @@ services:
       DEMO_SESSION_TTL_HOURS: ${DEMO_SESSION_TTL_HOURS:-24}
       DEMO_RATE_LIMIT_PER_HOUR: ${DEMO_RATE_LIMIT_PER_HOUR:-10}
       DEMO_RATE_LIMIT_PER_DAY: ${DEMO_RATE_LIMIT_PER_DAY:-30}
+      AUTH_RATE_LIMIT_PER_15M: ${AUTH_RATE_LIMIT_PER_15M:-15}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
@@ -120,6 +121,16 @@ services:
       GITHUB_WEBHOOK_OWNER_EMAIL: ${GITHUB_WEBHOOK_OWNER_EMAIL:-owner@deep-teaching.local}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A dt_backend.worker.celery_app inspect -d celery@$$HOSTNAME -t 5 ping | grep -q pong",
+        ]
+      interval: 30s
+      timeout: 10s
+      start_period: 25s
+      retries: 3
     depends_on:
       postgres:
         condition: service_healthy
@@ -138,7 +149,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-deep_teaching}
     volumes:
       - dt_pgdata_prod:/var/lib/postgresql/data
-      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+      - ./docker/init-db.prod.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-deep_teaching} -d ${POSTGRES_DB:-deep_teaching}"]
       interval: 10s

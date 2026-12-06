@@ -707,3 +707,27 @@ def test_dt_commit_path_filter_max_lines_and_pathspec_security(
     )
     assert res_too_high.exit_code != 0
     assert len(captured_payloads) == 3  # None of the invalid invocations hit the network
+
+
+def test_cli_code_collector_enforces_file_size_limit_and_caps_max_diff_chars(
+    tmp_path: Path,
+) -> None:
+    from dt_cli.git_collector import CollectorError, prepare_code_ingest
+    from dt_shared.schemas import MAX_DIFF_CHARS
+
+    # 1) > 5 MiB file is rejected cleanly with CollectorError before reading into RAM
+    huge_file = tmp_path / "huge.py"
+    huge_file.write_bytes(b"x" * (5 * 1024 * 1024 + 128))
+    with pytest.raises(CollectorError, match="5MB"):
+        prepare_code_ingest(cwd=tmp_path, target_spec="huge.py")
+
+    # 2) Long lines exceeding MAX_DIFF_CHARS (200k) under max_lines=2000 trim cleanly
+    #    without raising raw pydantic.ValidationError
+    wide_file = tmp_path / "wide.py"
+    wide_file.write_text(
+        "\n".join(f'line_{i} = "{"a" * 180}"' for i in range(1500)) + "\n",
+        encoding="utf-8",
+    )
+    prepared = prepare_code_ingest(cwd=tmp_path, target_spec="wide.py", max_lines=2000)
+    assert len(prepared.request.diff_or_code_text) <= MAX_DIFF_CHARS
+    assert prepared.masking_report.truncated_lines is True

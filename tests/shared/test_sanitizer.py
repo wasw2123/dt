@@ -278,3 +278,27 @@ def test_tight_budget_drops_lower_tier_cleanly_and_reports_exact_kept_file_count
     assert report.dropped_by_line_limit == ["README.md"]
     assert "diff --git a/src/core.py" in sanitized
     assert "diff --git a/README.md" not in sanitized
+
+
+def test_mask_secrets_redacts_empty_username_redis_url_and_dt_live_tokens_idempotently() -> None:
+    sample = "\n".join(
+        [
+            'REDIS_URL = "redis://:ProdRedisPass99!@redis:6379/0"',
+            'CACHE_URL = "rediss://:TlsCachePass88@cache.internal:6380/1"',
+            "# accidental bare token: dt_live_AbCdEf1234567890_XyZ987654321",
+        ]
+    )
+    masked, count = mask_secrets_in_text(sample)
+
+    assert count >= 3
+    assert "ProdRedisPass99!" not in masked
+    assert "TlsCachePass88" not in masked
+    assert "dt_live_AbCdEf1234567890_XyZ987654321" not in masked
+    assert "redis://:[REDACTED]@redis:6379/0" in masked
+    assert "rediss://:[REDACTED]@cache.internal:6380/1" in masked
+    assert "[REDACTED_DT_TOKEN]" in masked
+
+    # 2nd pass must be strictly idempotent with 0 further replacements
+    masked_again, count_again = mask_secrets_in_text(masked)
+    assert masked_again == masked
+    assert count_again == 0
