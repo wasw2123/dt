@@ -12,8 +12,11 @@ from sqlalchemy import select, text
 
 from dt_backend.core.config import Settings
 from dt_backend.core.database import build_engine, build_session_factory
-from dt_backend.core.prompt_guard import build_fenced_user_prompt
-from dt_backend.graph.nodes import _GRADE_SYSTEM, _format_docs_for_prompt
+from dt_backend.graph.nodes import (
+    _GRADE_SYSTEM,
+    build_grade_user_prompt,
+    extract_question_criteria,
+)
 from dt_backend.graph.state import CitationDocDict, RubricGrade, verify_rubric_citations
 from dt_backend.models import Concept
 from dt_backend.seeds.loader import load_all_seeds
@@ -73,7 +76,8 @@ async def test_live_25_case_rag_and_rubric_quantitative_evaluation() -> None:
                 text("TRUNCATE TABLE doc_chunks, concepts, users RESTART IDENTITY CASCADE")
             )
             await db.commit()
-            await load_all_seeds(db, embedder, owner_email=None)
+            seed_summary = await load_all_seeds(db, embedder, owner_email=None)
+            total_doc_chunks = seed_summary.doc_chunks_upserted
             concepts_by_slug = {
                 c.slug: c for c in (await db.scalars(select(Concept))).all()
             }
@@ -127,17 +131,26 @@ async def test_live_25_case_rag_and_rubric_quantitative_evaluation() -> None:
         async def _grade_one(case: GoldenEvalCase) -> RubricCaseResult:
             concept = concepts_by_slug[case.concept_slug]
             docs = docs_by_case[case.case_id]
-            docs_text = _format_docs_for_prompt(docs)
-            prompt = build_fenced_user_prompt(
-                f"[목표 개념]\n{concept.name} ({concept.slug}): {concept.summary}\n\n"
-                f"[출제된 질문]\n{case.question}\n\n"
-                f"[공식 문서 근거 — cited_chunk_ids는 아래 chunk_id 중에서만 선택]\n{docs_text}",
-                {
-                    "user_answer": case.user_answer,
-                    "diff_context": case.diff_context,
-                },
-            )
             async with sem:
+                # Derive hidden checklist blindly from (concept, question, docs) ONLY
+                criteria = await extract_question_criteria(
+                    llm,
+                    concept_name=concept.name,
+                    concept_slug=concept.slug,
+                    concept_summary=concept.summary,
+                    question=case.question,
+                    docs=docs,
+                )
+                prompt = build_grade_user_prompt(
+                    concept_name=concept.name,
+                    concept_slug=concept.slug,
+                    concept_summary=concept.summary,
+                    question=case.question,
+                    expected_criteria=criteria,
+                    docs=docs,
+                    user_answer=case.user_answer,
+                    diff_context=case.diff_context,
+                )
                 started = time.perf_counter()
                 rubric, resp = await llm.complete_structured(
                     _GRADE_SYSTEM,
@@ -177,6 +190,7 @@ async def test_live_25_case_rag_and_rubric_quantitative_evaluation() -> None:
             rag_results=rag_results,
             rubric_summary=rubric_summary,
             rubric_results=rubric_results,
+            total_doc_chunks=total_doc_chunks,
         )
         EVAL_REPORT_PATH.write_text(report_md, encoding="utf-8")
         print("\n" + report_md)

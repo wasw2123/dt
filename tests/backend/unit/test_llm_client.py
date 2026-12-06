@@ -406,3 +406,133 @@ async def test_stream_complete_emits_token_deltas_and_falls_back_on_unsupported_
         assert seen_stream_flags == [True, False]
         assert res_fb.content == "폴백 완성 응답"
         assert fallback_deltas == ["폴백 완성 응답"]
+
+
+async def test_stream_complete_recovers_from_http_200_empty_sse_and_caches_fallback() -> None:
+    calls: list[bool] = []
+
+    def empty_sse_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        is_stream = bool(body.get("stream", False))
+        calls.append(is_stream)
+        if is_stream:
+            # Simulates a reasoning-model proxy returning HTTP 200 with inline error / empty SSE
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=b'data: {"error":{"message":"stream unsupported for reasoning"}}\n\n',
+            )
+        return httpx.Response(200, json=_ok_json("복구된 트레이드오프 해설", model="gpt-5.5"))
+
+    deltas_1: list[str] = []
+    deltas_2: list[str] = []
+
+    async def collect_1(piece: str) -> None:
+        deltas_1.append(piece)
+
+    async def collect_2(piece: str) -> None:
+        deltas_2.append(piece)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(empty_sse_handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        r1 = await client.stream_complete("sys", "usr1", tier="strong", on_delta=collect_1)
+        assert r1.content == "복구된 트레이드오프 해설"
+        assert r1.prompt_tokens == 100
+        assert r1.completion_tokens == 40
+        assert deltas_1 == ["복구된 트레이드오프 해설"]
+        assert calls == [True, False]
+
+        # 2nd call skips broken stream probe directly and uses non-streaming fallback
+        r2 = await client.stream_complete("sys", "usr2", tier="strong", on_delta=collect_2)
+        assert r2.content == "복구된 트레이드오프 해설"
+        assert deltas_2 == ["복구된 트레이드오프 해설"]
+        assert calls == [True, False, False]
+
+
+async def test_stream_complete_rejects_midstream_error_and_abrupt_eof_and_retries_429() -> None:
+    # 1) Mid-stream inline error chunk after emitting partial text MUST raise (never save as stop)
+    mid_err_sse = (
+        'data: {"model":"gpt-5.4-mini","choices":[{"delta":{"content":"부분 텍스트"},'
+        '"finish_reason":null}]}\n\n'
+        'data: {"error":{"message":"upstream reset mid-stream"}}\n\n'
+    )
+
+    def mid_err_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=mid_err_sse.encode("utf-8"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mid_err_handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        with pytest.raises(LLMClientError):
+            await client.stream_complete("sys", "usr", tier="light")
+
+    # 2) Abrupt clean EOF mid-stream (neither [DONE] nor finish_reason) MUST raise
+    eof_sse = (
+        'data: {"model":"gpt-5.4-mini","choices":[{"delta":{"content":"잘린 문장"},'
+        '"finish_reason":null}]}\n\n'
+    )
+
+    def eof_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=eof_sse.encode("utf-8"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(eof_handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        with pytest.raises(LLMClientError):
+            await client.stream_complete("sys", "usr", tier="light")
+
+    # 3) Transient HTTP 429 before any delta falls back to complete() WITHOUT poisoning stream cache
+    seen_flags: list[bool] = []
+
+    def transient_429_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        is_stream = bool(body.get("stream", False))
+        seen_flags.append(is_stream)
+        if len(seen_flags) == 1:
+            return httpx.Response(429, json={"error": "rate_limit_exceeded"})
+        if is_stream:
+            ok_sse = (
+                'data: {"model":"gpt-5.4-mini","choices":[{"delta":{"content":"정상 스트림"},'
+                '"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=ok_sse.encode("utf-8"),
+            )
+        return httpx.Response(200, json=_ok_json("429 폴백 응답"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transient_429_handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        r_fb = await client.stream_complete("sys", "usr1", tier="light")
+        assert r_fb.content == "429 폴백 응답"
+        # Next call MUST still attempt streaming (not permanently disabled by transient 429)
+        r_ok = await client.stream_complete("sys", "usr2", tier="light")
+        assert r_ok.content == "정상 스트림"
+        assert seen_flags == [True, False, True]

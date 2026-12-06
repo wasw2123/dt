@@ -218,8 +218,7 @@ async def set_owner_password(
     plain_password: str,
 ) -> uuid.UUID:
     """Set or update the Argon2id password hash for a local owner account."""
-    cleaned = plain_password.strip()
-    if len(cleaned) < 8:
+    if len(plain_password.strip()) < 8:
         raise ValueError("비밀번호는 최소 8자 이상이어야 합니다.")
 
     owner = await db.scalar(
@@ -230,7 +229,7 @@ async def set_owner_password(
         db.add(owner)
         await db.flush()
 
-    owner.password_hash = hash_password(cleaned)
+    owner.password_hash = hash_password(plain_password)
     await db.commit()
     return owner.id
 

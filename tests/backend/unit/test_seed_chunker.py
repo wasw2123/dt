@@ -35,6 +35,7 @@ def test_real_seed_files_pass_referential_integrity_and_domain_coverage() -> Non
 
     chunk_domains = {ch.domain for ch in doc_chunks}
     assert chunk_domains == domains
+    assert len(doc_chunks) >= 40
     assert all(ch.source_url.startswith("https://") for ch in doc_chunks)
     assert all("Source:" not in ch.content for ch in doc_chunks)
 

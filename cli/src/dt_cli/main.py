@@ -1,5 +1,6 @@
 """Local dt CLI (`dt commit`, `dt code`, `dt list`, `dt study`, `dt status`) and aliases."""
 
+import re
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -156,7 +157,7 @@ def run_study_loop(
     while state.status == "active":
         try:
             raw_input = ask(
-                "\n답변 입력 (/multi: 여러 줄, /reveal: 해설, /abandon: 포기, /quit: 중단) > "
+                "\n입력 (/ask <질문>, /tradeoff, /multi, /reveal, /abandon, /quit) > "
             )
         except (KeyboardInterrupt, EOFError):
             console.print(
@@ -168,8 +169,8 @@ def run_study_loop(
         cleaned = raw_input.strip()
         if not cleaned:
             console.print(
-                "[dim]답변을 입력하거나 /multi(여러 줄), /reveal(해설), "
-                "/abandon(포기), /quit(중단)을 입력하세요.[/dim]"
+                "[dim]답변 또는 /ask <질문>, /tradeoff, /multi, /reveal, "
+                "/abandon, /quit을 입력하세요.[/dim]"
             )
             continue
 
@@ -189,24 +190,59 @@ def run_study_loop(
             )
             return state
 
+        ask_match = re.match(r"^/ask(?:\s+(.*))?$", cleaned, re.IGNORECASE | re.DOTALL)
+        if ask_match:
+            followup_q = (ask_match.group(1) or "").strip()
+            if not followup_q:
+                console.print("[dim]사용법: /ask <궁금한 질문 내용>[/dim]")
+                continue
+            sanitized_q, masked_q = mask_secrets_in_text(followup_q)
+            if masked_q > 0:
+                console.print(
+                    f"[yellow][INFO] 질문 내 민감정보 패턴 {masked_q}건을 "
+                    "로컬에서 마스킹했습니다.[/yellow]"
+                )
+            state = client.ask_followup(state.session_id, sanitized_q)
+            for turn in state.new_turns:
+                render_turn(console, turn, concept_names)
+            continue
+
+        if lowered == "/tradeoff":
+            state = client.request_tradeoff(state.session_id)
+            if state.new_turns:
+                for turn in state.new_turns:
+                    render_turn(console, turn, concept_names)
+            else:
+                console.print(
+                    "[dim]이미 해당 개념의 트레이드오프 보충 설명이 생성되었습니다.[/dim]"
+                )
+            continue
+
         if lowered == "/multi" or cleaned.startswith('"""'):
             initial = ""
-            if cleaned.startswith('"""'):
-                after = cleaned[3:]
-                if after.endswith('"""') and len(after) >= 3:
-                    cleaned = after[:-3].strip()
+            try:
+                if cleaned.startswith('"""'):
+                    after = cleaned[3:]
+                    if after.endswith('"""') and len(after) >= 3:
+                        cleaned = after[:-3].strip()
+                    else:
+                        console.print(
+                            '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
+                            "빈 줄 2회를 입력하세요.[/dim]"
+                        )
+                        cleaned = _collect_multiline_answer(ask, initial_line=after.strip())
                 else:
                     console.print(
                         '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
                         "빈 줄 2회를 입력하세요.[/dim]"
                     )
-                    cleaned = _collect_multiline_answer(ask, initial_line=after.strip())
-            else:
+                    cleaned = _collect_multiline_answer(ask, initial_line=initial)
+            except KeyboardInterrupt:
                 console.print(
-                    '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
-                    "빈 줄 2회를 입력하세요.[/dim]"
+                    "\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. "
+                    f"아래 명령으로 재개하세요:\n  dt study {ingested_item_id}[/yellow]"
                 )
-                cleaned = _collect_multiline_answer(ask, initial_line=initial)
+                return state
             if not cleaned:
                 console.print("[dim]입력이 비어 있어 제출을 취소했습니다.[/dim]")
                 continue

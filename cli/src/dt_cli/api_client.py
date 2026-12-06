@@ -25,6 +25,7 @@ TurnType = Literal[
     "deep_explain_code",
     "deep_explain_fundamental",
     "tradeoff_extra",
+    "followup_qa",
 ]
 
 
@@ -348,6 +349,31 @@ class DTAPIClient:
 
     def abandon_session(self, session_id: uuid.UUID) -> SessionState:
         resp = self._request("POST", f"/api/v1/sessions/{session_id}/abandon")
+        return SessionState.model_validate(resp.json())
+
+    def ask_followup(
+        self,
+        session_id: uuid.UUID,
+        question: str,
+        *,
+        concept_id: uuid.UUID | None = None,
+    ) -> SessionState:
+        body: dict[str, object] = {"question": question}
+        if concept_id is not None:
+            body["concept_id"] = str(concept_id)
+        resp = self._request("POST", f"/api/v1/sessions/{session_id}/ask", json_body=body)
+        return SessionState.model_validate(resp.json())
+
+    def request_tradeoff(
+        self,
+        session_id: uuid.UUID,
+        *,
+        concept_id: uuid.UUID | None = None,
+    ) -> SessionState:
+        body: dict[str, object] | None = (
+            {"concept_id": str(concept_id)} if concept_id is not None else None
+        )
+        resp = self._request("POST", f"/api/v1/sessions/{session_id}/tradeoff", json_body=body)
         return SessionState.model_validate(resp.json())
 
     def get_usage_metrics(self, *, days: int = 30) -> UserUsageMetricsResponse:

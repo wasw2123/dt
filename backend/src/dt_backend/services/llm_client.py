@@ -169,6 +169,7 @@ class OpenAICompatibleLLMClient:
         self._http_client = http_client
         self._supports_response_format = True
         self._reasoning_compat_models: set[str] = set()
+        self._stream_unsupported_models: set[str] = set()
 
     def resolve_model(self, tier: ModelTier) -> str:
         return self._light_model if tier == "light" else self._strong_model
@@ -326,6 +327,19 @@ class OpenAICompatibleLLMClient:
         max_tokens: int,
         on_delta: StreamDeltaCallback | None,
     ) -> LLMResponse:
+        if model in self._stream_unsupported_models:
+            fallback_resp = await self.complete(
+                system_prompt,
+                user_prompt,
+                tier=tier,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=False,
+            )
+            if on_delta is not None and fallback_resp.content:
+                await on_delta(fallback_resp.content)
+            return fallback_resp
+
         url = f"{self._base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self._api_key}"}
         reasoning_compat = model in self._reasoning_compat_models
@@ -354,7 +368,14 @@ class OpenAICompatibleLLMClient:
                 if response.status_code != 200:
                     body_bytes = await response.aread()
                     body_text = body_bytes.decode("utf-8", errors="replace")[:400]
-                    if response.status_code in (400, 422, 502):
+                    if response.status_code in (400, 422) or (
+                        response.status_code in _RETRYABLE_STATUS_CODES and not emitted_any
+                    ):
+                        lowered_body = body_text.lower()
+                        if response.status_code in (400, 422) and (
+                            "stream" in lowered_body or "unsupported" in lowered_body
+                        ):
+                            self._stream_unsupported_models.add(model)
                         logger.warning(
                             "llm_stream_fallback_to_non_stream",
                             model=model,
@@ -381,6 +402,9 @@ class OpenAICompatibleLLMClient:
                 finish_reason: str | None = None
                 prompt_tokens = 0
                 completion_tokens = 0
+                had_error_chunk = False
+                error_chunk_msg = ""
+                saw_done = False
 
                 async for raw_line in response.aiter_lines():
                     line = raw_line.strip()
@@ -388,6 +412,7 @@ class OpenAICompatibleLLMClient:
                         continue
                     data_part = line.removeprefix("data:").strip()
                     if data_part == "[DONE]":
+                        saw_done = True
                         break
                     try:
                         chunk_obj = json.loads(data_part)
@@ -395,6 +420,11 @@ class OpenAICompatibleLLMClient:
                         continue
                     if not isinstance(chunk_obj, dict):
                         continue
+                    err_val = chunk_obj.get("error")
+                    if err_val:
+                        had_error_chunk = True
+                        error_chunk_msg = str(err_val)[:200]
+                        break
                     if isinstance(chunk_obj.get("model"), str):
                         resolved_model = str(chunk_obj["model"])
                     usage = chunk_obj.get("usage")
@@ -418,9 +448,56 @@ class OpenAICompatibleLLMClient:
                                     if on_delta is not None:
                                         await on_delta(piece)
 
+                full_content = "".join(parts)
+                if not full_content.strip():
+                    logger.warning(
+                        "llm_stream_empty_fallback_to_non_stream",
+                        model=model,
+                        had_error_chunk=had_error_chunk,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                    )
+                    lowered_err = error_chunk_msg.lower()
+                    transient_markers = ("rate_limit", "429", "overloaded", "timeout", "503")
+                    is_transient_err = any(m in lowered_err for m in transient_markers)
+                    if (
+                        prompt_tokens == 0
+                        and completion_tokens == 0
+                        and not is_transient_err
+                        and (
+                            not had_error_chunk
+                            or "unsupported" in lowered_err
+                            or "stream" in lowered_err
+                        )
+                    ):
+                        self._stream_unsupported_models.add(model)
+                    fallback_resp = await self.complete(
+                        system_prompt,
+                        user_prompt,
+                        tier=tier,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=False,
+                    )
+                    if on_delta is not None and fallback_resp.content:
+                        await on_delta(fallback_resp.content)
+                    return fallback_resp
+
+                if had_error_chunk or (finish_reason is None and not saw_done):
+                    logger.warning(
+                        "llm_stream_interrupted_mid_response",
+                        model=model,
+                        had_error_chunk=had_error_chunk,
+                        saw_done=saw_done,
+                        emitted_chars=len(full_content),
+                    )
+                    raise LLMClientError(
+                        "LLM 스트리밍 응답이 완료 전에 중단되었습니다. 다시 시도하세요."
+                    )
+
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 stream_resp = LLMResponse(
-                    content="".join(parts),
+                    content=full_content,
                     model=resolved_model,
                     finish_reason=finish_reason or "stop",
                     prompt_tokens=prompt_tokens,

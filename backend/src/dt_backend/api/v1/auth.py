@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -30,6 +30,7 @@ from dt_backend.services.rate_limiter import DemoRateLimiter, extract_client_ip
 router = APIRouter(prefix="/auth", tags=["auth"])
 _bearer_scheme = HTTPBearer(auto_error=False)
 _WEB_SESSION_TTL_SECONDS = 7 * 24 * 3600
+_MAX_ACTIVE_API_TOKENS = 25
 
 
 class OwnerLoginRequest(BaseModel):
@@ -310,7 +311,7 @@ async def list_api_tokens(
         await db.scalars(
             select(ApiToken)
             .where(ApiToken.user_id == current_user.id)
-            .order_by(ApiToken.created_at.desc())
+            .order_by(ApiToken.revoked_at.is_not(None).asc(), ApiToken.created_at.desc())
             .limit(100)
         )
     ).all()
@@ -349,6 +350,24 @@ async def create_api_token(
         )
 
     now = datetime.now(UTC)
+    active_count = await db.scalar(
+        select(func.count())
+        .select_from(ApiToken)
+        .where(
+            ApiToken.user_id == current_user.id,
+            ApiToken.revoked_at.is_(None),
+            or_(ApiToken.expires_at.is_(None), ApiToken.expires_at > now),
+        )
+    )
+    if int(active_count or 0) >= _MAX_ACTIVE_API_TOKENS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"활성 API 토큰 최대 한도({_MAX_ACTIVE_API_TOKENS}개)에 도달했습니다. "
+                "사용하지 않는 토큰을 폐기한 뒤 다시 발급하세요."
+            ),
+        )
+
     expires_at = (
         now + timedelta(days=payload.expires_in_days)
         if payload.expires_in_days is not None
@@ -381,11 +400,16 @@ async def create_api_token(
 @router.delete("/tokens/{token_id}", response_model=ApiTokenSummary)
 async def revoke_api_token(
     token_id: uuid.UUID,
+    request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ApiTokenSummary:
     """Revoke an owned API token (`404` for other users' tokens to prevent IDOR)."""
     _require_non_demo_owner(current_user)
+    raw_token, _ = extract_raw_session_token(request, credentials)
+    current_hash = hash_api_token(raw_token) if raw_token else None
+
     tok = await db.scalar(
         select(ApiToken).where(
             ApiToken.id == token_id,
@@ -396,6 +420,14 @@ async def revoke_api_token(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="해당 API 토큰을 찾을 수 없습니다.",
+        )
+    if current_hash is not None and tok.token_hash == current_hash:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "현재 요청에 사용 중인 토큰은 여기에서 폐기할 수 없습니다. "
+                "로그아웃을 이용하세요."
+            ),
         )
     if tok.revoked_at is not None:
         raise HTTPException(

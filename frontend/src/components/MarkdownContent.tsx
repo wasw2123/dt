@@ -17,7 +17,7 @@ type BlockNode =
   | { kind: "paragraph"; lines: string[] };
 
 const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(([^)\s]+)\))/g;
+  /(`[^`\n]{1,500}`|\*\*[^*\n]{1,500}\*\*|\*[^*\n]{1,500}\*|\[[^\[\]\n]{1,200}\]\(([^()\s]{1,2048})\))/g;
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
@@ -85,7 +85,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 }
 
 function parseBlocks(raw: string): BlockNode[] {
-  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const lines = raw.replace(/\r\n?|\u2028|\u2029/g, "\n").split("\n");
   const blocks: BlockNode[] = [];
   let i = 0;
 
@@ -115,10 +115,10 @@ function parseBlocks(raw: string): BlockNode[] {
     }
 
     // ATX headings (#, ##, ###)
-    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    const headingMatch = /^(#{1,3})\s+([\s\S]+)$/.exec(trimmed);
     if (headingMatch) {
       const level = Math.min(3, headingMatch[1]?.length ?? 1) as 1 | 2 | 3;
-      blocks.push({ kind: "heading", level, text: headingMatch[2] ?? "" });
+      blocks.push({ kind: "heading", level, text: (headingMatch[2] ?? "").trim() });
       i += 1;
       continue;
     }
@@ -172,6 +172,11 @@ function parseBlocks(raw: string): BlockNode[] {
         break;
       }
       paraLines.push(cur);
+      i += 1;
+    }
+    if (paraLines.length === 0) {
+      // Hard progress invariant: always consume at least one line to prevent infinite loops
+      paraLines.push(lines[i] ?? "");
       i += 1;
     }
     blocks.push({ kind: "paragraph", lines: paraLines });

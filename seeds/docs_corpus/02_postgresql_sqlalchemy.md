@@ -37,3 +37,23 @@ Source: https://www.postgresql.org/docs/16/explicit-locking.html
 Source: https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html
 
 ORM에서 부모 목록 100건을 `SELECT`한 뒤 루프에서 지연 로딩(Lazy Loading) 관계를 읽으면 100번의 추가 쿼리가 나가는 **N+1 문제**가 발생하며, SQLAlchemy `AsyncSession`에서는 암묵적 동기 I/O가 금지되어 `MissingGreenlet` 예외가 발생한다. 따라서 `select(User).options(selectinload(User.api_tokens))`(`IN` 절 1회 추가 쿼리, 1:N 컬렉션 권장) 또는 `joinedload`(`LEFT OUTER JOIN`, N:1 단건 관계 권장)로 명시적 즉시 로딩(Eager Loading)을 지정하고, 커밋 후 속성 접근 시 재조회가 일어나지 않도록 `expire_on_commit=False`를 설정한다.
+
+## PostgreSQL JSONB GIN 인덱스(jsonb_path_ops)와 포함 연산자(@>) 최적화
+Source: https://www.postgresql.org/docs/16/datatype-json.html
+
+PostgreSQL `JSONB` 컬럼 내부 배열·객체를 애플리케이션으로 전체 로드해 순회하면 행 수가 증가할수록 I/O와 메모리가 선형 폭증하고 상한 제한(예: `LIMIT 100`) 시 오래된 레코드가 누락된다. `CREATE INDEX ... USING gin (col jsonb_path_ops)` 인덱스를 생성하면 JSONB 포함 연산자(`@>`)를 역색인(GIN)으로 직접 탐색할 수 있다. 기본 `jsonb_ops` 대비 `jsonb_path_ops`는 키 존재 연산자(`?`, `?|`, `?&`)를 지원하지 않는 대신 각 값의 경로 해시만 색인해 인덱스 크기가 훨씬 작고 `@>` 조회 속도가 빠르다.
+
+## PostgreSQL MVCC(다중 버전 동시성 제어)와 Autovacuum · Dead Tuple 정리
+Source: https://www.postgresql.org/docs/16/mvcc-intro.html
+
+PostgreSQL은 읽기 트랜잭션이 쓰기를 막지 않고 쓰기가 읽기를 막지 않도록 **MVCC(Multi-Version Concurrency Control)**를 구현한다. 행을 `UPDATE`하거나 `DELETE`해도 기존 튜플을 제자리에서 덮어쓰지 않고 트랜잭션 ID(`xmin`, `xmax`)를 표시한 새 버전 튜플을 추가한다. 이전 버전의 더 이상 보이지 않는 튜플(Dead Tuple)이 누적되면 테이블·인덱스 비대화(Bloat)와 트랜잭션 ID 랩어라운드 위험이 커지므로, 백그라운드 **Autovacuum** 프로세스가 주기적으로 죽은 튜플 공간을 재사용 가능 상태로 회수하고 통계 정보(`ANALYZE`)를 갱신해 쿼리 플래너 정확도를 유지한다.
+
+## SQLAlchemy 커넥션 풀(pool_size · max_overflow · pool_pre_ping)과 트랜잭션 경계
+Source: https://docs.sqlalchemy.org/en/20/core/pooling.html
+
+PostgreSQL은 백엔드 커넥션 1개당 별도 서버 프로세스와 메모리를 점유하므로 워커 수 × (`pool_size + max_overflow`) 합계가 PostgreSQL `max_connections`를 초과하지 않게 설계해야 한다. `pool_pre_ping=True`를 켜면 풀에서 커넥션을 꺼낼 때 경량 연결 상태 확인을 수행해 DB 재기동이나 유휴 방화벽 단절로 끊어진 소켓을 자동 폐기·재연결한다. 또한 외부 HTTP 호출이나 LLM 스트리밍 대기 시간 동안 DB 트랜잭션(`FOR UPDATE` 잠금 포함)을 길게 점유하지 않도록 필요한 최소 범위로 트랜잭션 경계를 관리해야 커넥션 풀 고갈과 잠금 대기를 방지할 수 있다.
+
+## Alembic 스키마 마이그레이션과 트랜잭션 DDL·다운그레이드 설계
+Source: https://alembic.sqlalchemy.org/en/latest/operations.html
+
+운영 스키마 변경은 ORM `create_all()` 대신 버전 관리되는 Alembic 마이그레이션 스크립트로 적용해야 환경 간 스키마 드리프트가 발생하지 않는다. PostgreSQL은 대부분의 DDL(`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`)을 트랜잭션 안에서 원자적으로 롤백할 수 있지만, 대규모 운영 테이블의 무중단 인덱스 생성(`CREATE INDEX CONCURRENTLY`)은 트랜잭션 블록 외부(`autocommit_block`)에서만 실행 가능하다. 모든 마이그레이션 리비전은 `upgrade()`와 대칭되는 `downgrade()`를 함께 구현해 CI에서 `upgrade -> downgrade -> upgrade` 왕복 무결성을 검증해야 한다.

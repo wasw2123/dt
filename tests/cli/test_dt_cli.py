@@ -1013,3 +1013,269 @@ def test_cli_init_metrics_skip_and_multiline_abandon_study(
     assert len(answer_calls) == 1
     assert answer_calls[0] == {"answer": "첫째 줄: 등호 조건 선행\n둘째 줄: 정렬 조건 후행"}
     assert any(m == "POST" and p.endswith("/abandon") for m, p, _ in actions_seen)
+
+
+def test_cli_study_ask_local_secret_masking_and_idempotent_tradeoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    concept_id = uuid.uuid4()
+    now_iso = "2026-12-07T04:10:00Z"
+    wire_calls: list[tuple[str, str, dict[str, object] | None]] = []
+    tradeoff_count = 0
+
+    base_session: dict[str, object] = {
+        "session_id": str(session_id),
+        "ingested_item_id": str(item_id),
+        "status": "active",
+        "resumed": False,
+        "current_concept_index": 0,
+        "total_concepts": 1,
+        "target_concepts": [
+            {
+                "concept_id": str(concept_id),
+                "slug": "db-composite-index-column-order",
+                "domain": "db-sql",
+                "name": "복합 인덱스 컬럼 순서",
+                "current_status": "partial",
+                "code_evidence": "ix_orders_user_created",
+            }
+        ],
+        "current_question": "선행 컬럼 기준을 설명하세요.",
+        "started_at": now_iso,
+        "completed_at": None,
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tradeoff_count
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        wire_calls.append((request.method, request.url.path, body))
+
+        if request.url.path == "/api/v1/sessions":
+            q_turn = {
+                "id": str(uuid.uuid4()),
+                "concept_id": str(concept_id),
+                "turn_index": 0,
+                "turn_type": "question",
+                "drilldown_level": 0,
+                "content": "선행 컬럼 기준을 설명하세요.",
+                "rubric_result": None,
+                "citations": [],
+                "token_usage": None,
+                "created_at": now_iso,
+            }
+            return httpx.Response(
+                200, json={**base_session, "new_turns": [q_turn], "turns": [q_turn]}
+            )
+
+        if request.url.path == f"/api/v1/sessions/{session_id}/ask":
+            assert isinstance(body, dict)
+            q_text = str(body.get("question") or "")
+            ask_turn = {
+                "id": str(uuid.uuid4()),
+                "concept_id": str(concept_id),
+                "turn_index": 1,
+                "turn_type": "followup_qa",
+                "drilldown_level": 0,
+                "content": "부분 인덱스는 WHERE 조건을 만족하는 행만 색인합니다.",
+                "rubric_result": {"question": q_text},
+                "citations": [],
+                "token_usage": None,
+                "created_at": now_iso,
+            }
+            return httpx.Response(
+                200,
+                json={**base_session, "new_turns": [ask_turn], "turns": [ask_turn]},
+            )
+
+        if request.url.path == f"/api/v1/sessions/{session_id}/tradeoff":
+            tradeoff_count += 1
+            if tradeoff_count == 1:
+                to_turn = {
+                    "id": str(uuid.uuid4()),
+                    "concept_id": str(concept_id),
+                    "turn_index": 2,
+                    "turn_type": "tradeoff_extra",
+                    "drilldown_level": 0,
+                    "content": (
+                        "인덱스 과다 생성은 INSERT/UPDATE 쓰기 증폭과 "
+                        "VACUUM 부하를 키웁니다."
+                    ),
+                    "rubric_result": None,
+                    "citations": [],
+                    "token_usage": None,
+                    "created_at": now_iso,
+                }
+                return httpx.Response(
+                    200,
+                    json={**base_session, "new_turns": [to_turn], "turns": [to_turn]},
+                )
+            return httpx.Response(
+                200,
+                json={**base_session, "resumed": True, "new_turns": [], "turns": []},
+            )
+
+        raise AssertionError(f"Unexpected CLI request: {request.method} {request.url.path}")
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_handler)),
+    )
+    raw_secret = "sk-antigravity-secret-99999999999999999999"
+    inputs = iter(
+        [
+            f"/ask {raw_secret} 포함 부분 인덱스 차이가 뭔가요?",
+            "/tradeoff",
+            "/tradeoff",
+            "/quit",
+        ]
+    )
+    monkeypatch.setattr(cli_main, "_prompt_fn", lambda _msg: next(inputs))
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res.exit_code == 0, res.output
+    ask_calls = [b for m, p, b in wire_calls if m == "POST" and p.endswith("/ask")]
+    assert len(ask_calls) == 1
+    assert ask_calls[0] is not None
+    sent_q = str(ask_calls[0]["question"])
+    assert raw_secret not in sent_q
+    assert "[REDACTED" in sent_q
+    # Must NOT have triggered /answer grading
+    assert not any(p.endswith("/answer") for _, p, _ in wire_calls)
+    assert tradeoff_count == 2
+    assert "쓰기 증폭" in res.output
+    assert "이미 해당 개념의 트레이드오프" in res.output
+
+
+def test_cli_security_hardening_atomic_config_ask_boundary_and_multi_ctrl_c(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1) Pre-existing default-umask config is atomically tightened to 0600 without altering parent
+    parent_dir = tmp_path / "existing_dir"
+    parent_dir.mkdir()
+    orig_parent_mode = parent_dir.stat().st_mode & 0o777
+    cfg_file = parent_dir / "config.toml"
+    cfg_file.write_text('api_url = "http://old"\n', encoding="utf-8")
+
+    def _me_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") == "Bearer dt_live_bad":
+            return httpx.Response(401, json={"detail": "bad token"})
+        return httpx.Response(
+            200,
+            json={
+                "id": str(uuid.uuid4()),
+                "email": "owner@deep-teaching.local",
+                "auth_provider": "local",
+                "external_sub": None,
+                "is_demo": False,
+                "expires_at": None,
+            },
+        )
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_me_handler)),
+    )
+    runner = CliRunner()
+
+    # 401 failure during dt init MUST NOT overwrite config file
+    res_fail = runner.invoke(
+        cli_main.app,
+        [
+            "init",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_bad",
+            "--config-path",
+            str(cfg_file),
+        ],
+    )
+    assert res_fail.exit_code != 0
+    assert "http://old" in cfg_file.read_text(encoding="utf-8")
+
+    # Valid dt init atomically tightens file to 0600 while preserving existing parent dir mode
+    res_ok = runner.invoke(
+        cli_main.app,
+        [
+            "init",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_good_token_1234567890",
+            "--config-path",
+            str(cfg_file),
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert (cfg_file.stat().st_mode & 0o777) == 0o600
+    assert (parent_dir.stat().st_mode & 0o777) == orig_parent_mode
+
+    # 2) "/asking ..." is NOT hijacked as /ask, and Ctrl+C inside /multi exits cleanly
+    item_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    concept_id = uuid.uuid4()
+    now_iso = "2026-12-07T04:45:00Z"
+    seen_paths: list[str] = []
+
+    base_session: dict[str, object] = {
+        "session_id": str(session_id),
+        "ingested_item_id": str(item_id),
+        "status": "active",
+        "resumed": False,
+        "current_concept_index": 0,
+        "total_concepts": 1,
+        "target_concepts": [
+            {
+                "concept_id": str(concept_id),
+                "slug": "db-composite-index-column-order",
+                "domain": "db-sql",
+                "name": "복합 인덱스 컬럼 순서",
+                "current_status": "partial",
+            }
+        ],
+        "current_question": "질문입니다.",
+        "started_at": now_iso,
+        "completed_at": None,
+        "new_turns": [],
+        "turns": [],
+    }
+
+    def _study_handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, json=base_session)
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_study_handler)),
+    )
+
+    step_calls = 0
+
+    def _prompt_with_ctrl_c(_msg: str) -> str:
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+            return "/asking is a normal word, not a slash command"
+        if step_calls == 2:
+            return "/multi"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_main, "_prompt_fn", _prompt_with_ctrl_c)
+    res_study = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_study.exit_code == 0, res_study.output
+    assert any(p.endswith("/answer") for p in seen_paths)
+    assert not any(p.endswith("/ask") for p in seen_paths)
+    assert "체크포인트에 저장되었습니다" in res_study.output

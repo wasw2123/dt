@@ -11,15 +11,20 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fenced_user_prompt
+from dt_backend.graph.nodes import _STYLE_RULES, _docs_to_citation_dicts, _format_docs_for_prompt
 from dt_backend.graph.state import (
+    CitationDocDict,
     CitationRef,
     ConceptOutcomeDict,
     ConceptTargetDict,
     MasteryStatusLiteral,
     StudyState,
+    TokenUsageDict,
     TurnEventDict,
     TurnTypeLiteral,
 )
+from dt_backend.graph.streaming import emit_stream_event, is_stream_active
 from dt_backend.models import (
     Concept,
     IngestedItem,
@@ -33,12 +38,36 @@ from dt_backend.services.context_scoper import (
     build_concept_scoped_context,
     build_fair_diff_context,
 )
+from dt_backend.services.embedding_client import EmbeddingClient
+from dt_backend.services.llm_client import LLMClient, LLMResponse
 from dt_backend.services.mastery_service import apply_mastery_outcome
+from dt_backend.services.rag_retriever import HybridRagRetriever
 from dt_shared.sanitizer import mask_secrets_in_text
 
 StudyCompiledGraph = CompiledStateGraph[StudyState, None, StudyState, StudyState]
 
 MAX_SESSION_CONCEPTS = 3
+
+_FOLLOWUP_ASK_SYSTEM = (
+    "당신은 백엔드·AI 엔지니어의 코드 학습을 돕는 기술 튜터입니다.\n"
+    "사용자가 학습 세션 도중 던진 자유 후속 질문(`/ask`)에 대해, 현재 코드 맥락과 "
+    "제공된 공식 문서 근거를 바탕으로 정확하고 간결하게(4~8문장) 답변하세요.\n"
+    "중요: 현재 진행 중인 진단/확인 질문(`pending_question`)의 정답을 통째로 대신 스포일러하지 "
+    "말고, 사용자가 질문한 원리·비교·예외 조건에 직접 답하세요.\n"
+    + _STYLE_RULES
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
+
+_TRADEOFF_EXTRA_SYSTEM = (
+    "당신은 시니어 백엔드·AI 아키텍트 튜터입니다 (실무 트레이드오프 보충 — tradeoff_extra).\n"
+    "사용자가 해당 개념을 이해했으므로, 한 단계 깊은 실무 관점의 트레이드오프·운영 한계·"
+    "대안 선택 기준·흔한 프로덕션 장애 패턴을 현재 코드 맥락 및 공식 문서 근거와 연결해 "
+    "4~7문장으로 밀도 있게 정리하세요.\n"
+    + _STYLE_RULES
+    + "\n"
+    + ANTI_INJECTION_SYSTEM_CLAUSE
+)
 
 
 class SessionNotFoundError(ValueError):
@@ -363,6 +392,367 @@ class StudySessionService:
             user.id,
             resumed=False,
             new_turn_ids=set(),
+        )
+
+    async def ask_followup(
+        self,
+        db: AsyncSession,
+        *,
+        llm: LLMClient,
+        retriever: HybridRagRetriever,
+        embedder: EmbeddingClient,
+        user: User,
+        session_id: uuid.UUID,
+        question_text: str,
+        concept_id: uuid.UUID | None = None,
+    ) -> SessionStateResponse:
+        """Answer a free-form /ask question without grading or mutating mastery/drilldown."""
+        session = await self._lock_session_for_side_turn(db, user.id, session_id)
+        target_concept, code_evidence, diff_context, existing_turns = (
+            await self._resolve_side_turn_context(
+                db,
+                session=session,
+                user_id=user.id,
+                requested_concept_id=concept_id,
+                prefer_passed_concept=False,
+            )
+        )
+
+        sanitized_question, _ = mask_secrets_in_text(question_text.strip())
+        await emit_stream_event(
+            "stage",
+            {"stage": "followup_qa", "message": "공식 문서 검색 및 자유 질문 답변 생성 중..."},
+        )
+        rag_query = (
+            f"{target_concept.name} {sanitized_question} {code_evidence}"
+        ).strip()[:600]
+        docs = await self._retrieve_side_docs(
+            db,
+            retriever=retriever,
+            embedder=embedder,
+            query=rag_query,
+            domain=target_concept.domain,
+        )
+        pending_question = _latest_question_from_turns(existing_turns, session.status) or ""
+        prompt = build_fenced_user_prompt(
+            f"[현재 학습 개념]\n{target_concept.name} ({target_concept.slug}): "
+            f"{target_concept.summary}\n\n"
+            f"[공식 문서 근거]\n{_format_docs_for_prompt(docs)}\n\n"
+            "아래 `user_followup_question`에 정확한 기술 용어와 코드 맥락으로 답변하세요.",
+            {
+                "user_followup_question": sanitized_question,
+                "pending_question": pending_question,
+                "code_evidence": code_evidence,
+                "diff_context": diff_context,
+            },
+        )
+        resp = await self._stream_or_complete_side_turn(
+            llm=llm,
+            turn_type="followup_qa",
+            concept_id=str(target_concept.id),
+            system_prompt=_FOLLOWUP_ASK_SYSTEM,
+            user_prompt=prompt,
+            tier="light",
+            temperature=0.2,
+            max_tokens=1200,
+        )
+
+        next_turn_index = (existing_turns[-1].turn_index + 1) if existing_turns else 0
+        drilldown_level = existing_turns[-1].drilldown_level if existing_turns else 0
+        event: TurnEventDict = {
+            "concept_id": str(target_concept.id),
+            "turn_type": "followup_qa",
+            "drilldown_level": drilldown_level,
+            "content": resp.content.strip(),
+            "rubric_result": {"question": sanitized_question},
+            "citations": _docs_to_citation_dicts(docs),
+            "token_usage": TokenUsageDict(
+                model=resp.model,
+                prompt_tokens=resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens,
+                call_count=resp.call_count,
+                latency_ms=resp.latency_ms,
+            ),
+        }
+        created = await self._persist_pending_turns(
+            db,
+            session.id,
+            start_index=next_turn_index,
+            events=[event],
+        )
+        await db.commit()
+        await db.refresh(session)
+        return await self._build_response(
+            db,
+            session,
+            user.id,
+            resumed=False,
+            new_turn_ids={t.id for t in created},
+        )
+
+    async def generate_tradeoff_extra(
+        self,
+        db: AsyncSession,
+        *,
+        llm: LLMClient,
+        retriever: HybridRagRetriever,
+        embedder: EmbeddingClient,
+        user: User,
+        session_id: uuid.UUID,
+        concept_id: uuid.UUID | None = None,
+    ) -> SessionStateResponse:
+        """Generate an on-demand tradeoff_extra turn (idempotent per session + concept)."""
+        session = await self._lock_session_for_side_turn(db, user.id, session_id)
+        target_concept, code_evidence, diff_context, existing_turns = (
+            await self._resolve_side_turn_context(
+                db,
+                session=session,
+                user_id=user.id,
+                requested_concept_id=concept_id,
+                prefer_passed_concept=True,
+            )
+        )
+
+        # Idempotent: avoid redundant LLM calls if tradeoff_extra already exists for this concept
+        for turn in existing_turns:
+            if turn.turn_type == "tradeoff_extra" and turn.concept_id == target_concept.id:
+                return await self._build_response(
+                    db,
+                    session,
+                    user.id,
+                    resumed=True,
+                    new_turn_ids=set(),
+                )
+
+        await emit_stream_event(
+            "stage",
+            {"stage": "tradeoff_extra", "message": "실무 트레이드오프·운영 한계 보충 생성 중..."},
+        )
+        rag_query = (
+            f"{target_concept.name} 트레이드오프 한계 운영 대안 {code_evidence}"
+        ).strip()[:600]
+        docs = await self._retrieve_side_docs(
+            db,
+            retriever=retriever,
+            embedder=embedder,
+            query=rag_query,
+            domain=target_concept.domain,
+        )
+        prompt = build_fenced_user_prompt(
+            f"[목표 개념]\n{target_concept.name} ({target_concept.slug}): "
+            f"{target_concept.summary}\n\n"
+            f"[공식 문서 근거]\n{_format_docs_for_prompt(docs)}\n\n"
+            "현재 코드 맥락을 기준으로 프로덕션 환경의 트레이드오프, 운영 한계, "
+            "대안 선택 기준을 정리하세요.",
+            {
+                "code_evidence": code_evidence,
+                "diff_context": diff_context,
+            },
+        )
+        resp = await self._stream_or_complete_side_turn(
+            llm=llm,
+            turn_type="tradeoff_extra",
+            concept_id=str(target_concept.id),
+            system_prompt=_TRADEOFF_EXTRA_SYSTEM,
+            user_prompt=prompt,
+            tier="strong",
+            temperature=0.2,
+            max_tokens=1600,
+        )
+
+        next_turn_index = (existing_turns[-1].turn_index + 1) if existing_turns else 0
+        event: TurnEventDict = {
+            "concept_id": str(target_concept.id),
+            "turn_type": "tradeoff_extra",
+            "drilldown_level": 0,
+            "content": resp.content.strip(),
+            "rubric_result": None,
+            "citations": _docs_to_citation_dicts(docs),
+            "token_usage": TokenUsageDict(
+                model=resp.model,
+                prompt_tokens=resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens,
+                call_count=resp.call_count,
+                latency_ms=resp.latency_ms,
+            ),
+        }
+        created = await self._persist_pending_turns(
+            db,
+            session.id,
+            start_index=next_turn_index,
+            events=[event],
+        )
+        await db.commit()
+        await db.refresh(session)
+        return await self._build_response(
+            db,
+            session,
+            user.id,
+            resumed=False,
+            new_turn_ids={t.id for t in created},
+        )
+
+    async def _lock_session_for_side_turn(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+    ) -> StudySession:
+        try:
+            session = await db.scalar(
+                select(StudySession)
+                .where(
+                    StudySession.id == session_id,
+                    StudySession.user_id == user_id,
+                )
+                .with_for_update(nowait=True)
+            )
+        except DBAPIError as exc:
+            if _is_lock_not_available(exc):
+                raise SessionConflictError(
+                    "이미 처리 중인 요청이 있습니다. 잠시 후 다시 시도하세요."
+                ) from exc
+            raise
+
+        if session is None:
+            raise SessionNotFoundError("해당 학습 세션을 찾을 수 없습니다.")
+        if session.status == "abandoned":
+            raise SessionConflictError("중단된 학습 세션에서는 요청할 수 없습니다.")
+        return session
+
+    async def _resolve_side_turn_context(
+        self,
+        db: AsyncSession,
+        *,
+        session: StudySession,
+        user_id: uuid.UUID,
+        requested_concept_id: uuid.UUID | None,
+        prefer_passed_concept: bool,
+    ) -> tuple[Concept, str, str, list[StudyTurn]]:
+        existing_turns = list(
+            (
+                await db.scalars(
+                    select(StudyTurn)
+                    .where(StudyTurn.session_id == session.id)
+                    .order_by(StudyTurn.turn_index.asc())
+                )
+            ).all()
+        )
+        target_ids = [uuid.UUID(raw_id) for raw_id in (session.target_concept_ids or [])]
+        if not target_ids:
+            raise SessionConflictError("세션에 연결된 학습 개념이 없습니다.")
+
+        chosen_cid: uuid.UUID
+        if requested_concept_id is not None:
+            if requested_concept_id not in target_ids:
+                raise SessionNotFoundError("해당 세션에 속하지 않는 개념입니다.")
+            chosen_cid = requested_concept_id
+        elif prefer_passed_concept:
+            passed_cid: uuid.UUID | None = None
+            for turn in reversed(existing_turns):
+                if (
+                    turn.turn_type == "grade_feedback"
+                    and isinstance(turn.rubric_result, dict)
+                    and turn.rubric_result.get("grade") == "pass"
+                    and turn.concept_id in target_ids
+                ):
+                    passed_cid = turn.concept_id
+                    break
+            fallback_idx = min(session.current_concept_index, len(target_ids) - 1)
+            chosen_cid = passed_cid or target_ids[fallback_idx]
+        else:
+            idx = min(session.current_concept_index, len(target_ids) - 1)
+            chosen_cid = target_ids[idx]
+
+        concept = await db.scalar(select(Concept).where(Concept.id == chosen_cid))
+        if concept is None:
+            raise SessionNotFoundError("해당 학습 개념을 찾을 수 없습니다.")
+
+        parent_item = await db.scalar(
+            select(IngestedItem).where(
+                IngestedItem.id == session.ingested_item_id,
+                IngestedItem.user_id == user_id,
+            )
+        )
+        code_evidence = ""
+        diff_context = ""
+        if parent_item is not None:
+            for entry in parent_item.extracted_concepts or []:
+                if entry.get("concept_id") == str(concept.id):
+                    code_evidence = str(entry.get("code_evidence") or "")
+                    break
+            diff_context = build_concept_scoped_context(
+                parent_item.sanitized_diff or "",
+                parent_item.file_contexts or [],
+                concept_name=concept.name,
+                concept_slug=concept.slug,
+                concept_summary=concept.summary,
+                code_evidence=code_evidence,
+            ) or _build_diff_context(parent_item)
+
+        return concept, code_evidence, diff_context, existing_turns
+
+    async def _retrieve_side_docs(
+        self,
+        db: AsyncSession,
+        *,
+        retriever: HybridRagRetriever,
+        embedder: EmbeddingClient,
+        query: str,
+        domain: str,
+    ) -> list[CitationDocDict]:
+        hits = await retriever.retrieve(db, embedder, query, domain=domain, top_k=4)
+        if not hits:
+            hits = await retriever.retrieve(db, embedder, query, domain=None, top_k=4)
+        return [
+            CitationDocDict(
+                chunk_id=str(h.chunk_id),
+                source_name=h.source_name,
+                section_title=h.section_title,
+                source_url=h.source_url,
+                content=h.content,
+            )
+            for h in hits
+        ]
+
+    async def _stream_or_complete_side_turn(
+        self,
+        *,
+        llm: LLMClient,
+        turn_type: str,
+        concept_id: str,
+        system_prompt: str,
+        user_prompt: str,
+        tier: Literal["light", "strong"],
+        temperature: float,
+        max_tokens: int,
+    ) -> LLMResponse:
+        if not is_stream_active():
+            return await llm.complete(
+                system_prompt,
+                user_prompt,
+                tier=tier,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+        async def _on_delta(chunk: str) -> None:
+            await emit_stream_event(
+                "delta",
+                {
+                    "turn_type": turn_type,
+                    "concept_id": concept_id,
+                    "chunk": chunk,
+                },
+            )
+
+        return await llm.stream_complete(
+            system_prompt,
+            user_prompt,
+            tier=tier,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_delta=_on_delta,
         )
 
     async def _resume_session(

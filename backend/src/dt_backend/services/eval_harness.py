@@ -231,6 +231,7 @@ def render_eval_report_markdown(
     rag_results: Sequence[RagCaseResult],
     rubric_summary: RubricMetricsSummary | None = None,
     rubric_results: Sequence[RubricCaseResult] | None = None,
+    total_doc_chunks: int = 23,
 ) -> str:
     """Render a reproducible Markdown evaluation report for docs/EVAL_REPORT.md."""
     lines: list[str] = [
@@ -240,9 +241,9 @@ def render_eval_report_markdown(
         f"- **데이터셋**: `tests/eval/golden_dataset.jsonl` ({rag_summary.total_cases}건, "
         "5개 도메인 균등 분포, 증상·현상 중심 비유도 질의)",
         f"- **임베딩 모델**: `{embedding_model}` "
-        "(전역 23개 공식 문서 청크 대상, 도메인 필터 미적용)",
-        f"- **채점 모델**: `{strong_model}` (프로덕션 `_GRADE_SYSTEM` + `RubricGrade` + "
-        "`verify_rubric_citations` 동일 경로)",
+        f"(전역 {total_doc_chunks}개 공식 문서 청크 대상, 도메인 필터 미적용)",
+        f"- **채점 모델**: `{strong_model}` (프로덕션 `expected_criteria` 체크리스트 + "
+        "`_GRADE_SYSTEM` + `RubricGrade` + `verify_rubric_citations` 동일 경로)",
         "",
         "---",
         "",
@@ -338,7 +339,7 @@ def render_eval_report_markdown(
             "",
             "---",
             "",
-            "## 3. 케이스별 검색 순위 상세 (전역 23청크 기준)",
+            f"## 3. 케이스별 검색 순위 상세 (전역 {total_doc_chunks}청크 기준)",
             "",
             "| case_id | 도메인 | 하이브리드 순위 | 벡터 단독 순위 | 정답 섹션 |",
             "|---|---|---:|---:|---|",

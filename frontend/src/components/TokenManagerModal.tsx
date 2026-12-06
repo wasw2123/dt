@@ -61,13 +61,18 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
       return;
     }
     setErrorMsg(null);
+    let resolvedDays: number | null = null;
+    if (expiresDays.trim()) {
+      const parsedDays = Number.parseInt(expiresDays.trim(), 10);
+      if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+        setErrorMsg("만료일(일)은 1~365 사이의 정수이거나 비워 두어야 합니다.");
+        return;
+      }
+      resolvedDays = parsedDays;
+    }
     setSubmitting(true);
     try {
-      const parsedDays = expiresDays.trim() ? Number.parseInt(expiresDays.trim(), 10) : null;
-      const created = await createApiToken(
-        cleanedName,
-        parsedDays && Number.isFinite(parsedDays) ? parsedDays : null,
-      );
+      const created = await createApiToken(cleanedName, resolvedDays);
       setNewlyIssuedToken(created.api_token);
       setName("");
       setExpiresDays("");
@@ -136,7 +141,11 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
                 </code>
                 <button
                   type="button"
-                  onClick={() => void navigator.clipboard.writeText(newlyIssuedToken)}
+                  onClick={() => {
+                    void navigator.clipboard.writeText(newlyIssuedToken).catch(() => {
+                      setErrorMsg("클립보드 복사에 실패했습니다. 토큰을 직접 선택해 복사하세요.");
+                    });
+                  }}
                   className="shrink-0 cursor-pointer rounded bg-emerald-800 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
                 >
                   복사

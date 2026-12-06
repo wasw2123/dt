@@ -67,7 +67,10 @@ async def test_ux_ops_skip_abandon_delta_streaming_tokens_password_and_gin_histo
         if "간결하고 정확하게 설명" in sys_prompt:
             return "핵심 요약입니다."
         if "출제자" in sys_prompt:
-            return "확인 질문입니다: 왜 GIN 인덱스를 사용하나요?"
+            return (
+                "확인 질문입니다: PostgreSQL JSONB 컬럼에서 @> 포함 연산자에 "
+                "jsonb_path_ops GIN 인덱스를 사용하는 이유를 설명하세요."
+            )
         if "1차 심화" in sys_prompt:
             return "1차 심화 코드 해설: JSONB @> 포함 연산자는 jsonb_path_ops GIN 인덱스를 탑니다."
         raise AssertionError(f"Unexpected prompt: {sys_prompt}")
@@ -451,10 +454,20 @@ async def test_ux_ops_skip_abandon_delta_streaming_tokens_password_and_gin_histo
                 assert "token_hash" not in list_res.text
                 assert new_raw not in list_res.text
 
-                # Bob cannot revoke Alice's token (404); Alice revokes -> immediate 401 + 409 on 2nd
+                # Bob cannot revoke Alice's token (404); Demo user cannot delete tokens (403)
                 assert (
                     await client.delete(f"/api/v1/auth/tokens/{new_tid}", headers=bob_headers)
                 ).status_code == 404
+                assert (
+                    await client.delete(f"/api/v1/auth/tokens/{new_tid}", headers=demo_headers)
+                ).status_code == 403
+                # Self-revocation of the active auth token returns 409 Conflict
+                assert (
+                    await client.delete(
+                        f"/api/v1/auth/tokens/{new_tid}",
+                        headers={"Authorization": f"Bearer {new_raw}"},
+                    )
+                ).status_code == 409
                 rev_res = await client.delete(
                     f"/api/v1/auth/tokens/{new_tid}", headers=alice_headers
                 )
@@ -468,5 +481,93 @@ async def test_ux_ops_skip_abandon_delta_streaming_tokens_password_and_gin_histo
                         "/api/v1/me", headers={"Authorization": f"Bearer {new_raw}"}
                     )
                 ).status_code == 401
+
+                # F) Cookie-authenticated CSRF protection on newly added mutating endpoints
+                cookie_login = await client.post(
+                    "/api/v1/auth/token-login",
+                    headers={"Origin": "http://localhost:3000"},
+                    json={"api_token": alice_raw},
+                )
+                assert cookie_login.status_code == 200
+                cookie_val = cookie_login.cookies.get("dt_session")
+                assert cookie_val is not None
+                bad_origin = {"Origin": "https://evil.example"}
+                good_origin = {"Origin": "http://localhost:3000"}
+                cookie_dict = {"dt_session": cookie_val}
+
+                assert (
+                    await client.post(
+                        "/api/v1/auth/tokens",
+                        cookies=cookie_dict,
+                        headers=bad_origin,
+                        json={"name": "csrf-blocked"},
+                    )
+                ).status_code == 403
+                assert (
+                    await client.post(
+                        f"/api/v1/queue/{main_item_id}/skip",
+                        cookies=cookie_dict,
+                        headers=bad_origin,
+                    )
+                ).status_code == 403
+                csrf_tok_res = await client.post(
+                    "/api/v1/auth/tokens",
+                    cookies=cookie_dict,
+                    headers=good_origin,
+                    json={"name": "csrf-allowed"},
+                )
+                assert csrf_tok_res.status_code == 201
+                csrf_tid = csrf_tok_res.json()["id"]
+                assert (
+                    await client.delete(
+                        f"/api/v1/auth/tokens/{csrf_tid}",
+                        cookies=cookie_dict,
+                        headers=bad_origin,
+                    )
+                ).status_code == 403
+                assert (
+                    await client.delete(
+                        f"/api/v1/auth/tokens/{csrf_tid}",
+                        cookies=cookie_dict,
+                        headers=good_origin,
+                    )
+                ).status_code == 200
+
+                # G) Active-first ordering & 25-token cap enforcement + whitespace password login
+                async with session_factory() as pw_db:
+                    await set_owner_password(
+                        pw_db,
+                        owner_email="alice-ux@example.com",
+                        plain_password=" SpacePass#2026 ",
+                    )
+                ws_login = await client.post(
+                    "/api/v1/auth/login",
+                    headers=good_origin,
+                    json={"email": "alice-ux@example.com", "password": " SpacePass#2026 "},
+                )
+                assert ws_login.status_code == 200
+
+                list_ordered = (
+                    await client.get("/api/v1/auth/tokens", headers=alice_headers)
+                ).json()
+                revoked_flags = [row["revoked_at"] is not None for row in list_ordered]
+                # All active tokens (False) MUST appear before revoked tokens (True)
+                assert revoked_flags == sorted(revoked_flags)
+
+                # Fill active tokens up to 25 cap and verify the 26th returns 409 Conflict
+                active_so_far = sum(1 for row in list_ordered if row["revoked_at"] is None)
+                for extra_i in range(25 - active_so_far):
+                    cap_res = await client.post(
+                        "/api/v1/auth/tokens",
+                        headers=alice_headers,
+                        json={"name": f"cap-tok-{extra_i}"},
+                    )
+                    assert cap_res.status_code == 201
+                over_cap = await client.post(
+                    "/api/v1/auth/tokens",
+                    headers=alice_headers,
+                    json={"name": "over-cap"},
+                )
+                assert over_cap.status_code == 409
     finally:
         await engine.dispose()

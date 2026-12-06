@@ -7,11 +7,13 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dt_backend.core.auth import get_current_user
 from dt_backend.core.database import get_db_session
 from dt_backend.models import IngestedItem, StudySession, User
+from dt_backend.services.session_service import _is_lock_not_available
 from dt_shared.schemas import ExtractedConceptBrief, FileContextSnippet, MaskingReport
 
 router = APIRouter(prefix="/queue", tags=["queue"])
@@ -203,14 +205,36 @@ async def skip_queue_item(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> QueueItemSummary:
     """Manually skip a pending or in-progress queue item (abandoning any active session)."""
-    row = await db.scalar(
-        select(IngestedItem)
-        .where(
-            IngestedItem.id == item_id,
-            IngestedItem.user_id == current_user.id,
+    # Canonical lock order (StudySession -> IngestedItem) with NOWAIT prevents AB-BA deadlocks
+    # against _resume_session / abandon_session (which also lock StudySession first).
+    try:
+        active_sessions = (
+            await db.scalars(
+                select(StudySession)
+                .where(
+                    StudySession.user_id == current_user.id,
+                    StudySession.ingested_item_id == item_id,
+                    StudySession.status == "active",
+                )
+                .with_for_update(nowait=True)
+            )
+        ).all()
+        row = await db.scalar(
+            select(IngestedItem)
+            .where(
+                IngestedItem.id == item_id,
+                IngestedItem.user_id == current_user.id,
+            )
+            .with_for_update(nowait=True)
         )
-        .with_for_update()
-    )
+    except DBAPIError as exc:
+        if _is_lock_not_available(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="진행 중인 학습 요청이 처리 중입니다. 잠시 후 다시 시도하세요.",
+            ) from exc
+        raise
+
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -223,18 +247,10 @@ async def skip_queue_item(
         )
 
     now = datetime.now(UTC)
-    active_sessions = (
-        await db.scalars(
-            select(StudySession).where(
-                StudySession.user_id == current_user.id,
-                StudySession.ingested_item_id == row.id,
-                StudySession.status == "active",
-            )
-        )
-    ).all()
     for active_sess in active_sessions:
-        active_sess.status = "abandoned"
-        active_sess.completed_at = now
+        if active_sess.status == "active":
+            active_sess.status = "abandoned"
+            active_sess.completed_at = now
 
     row.queue_status = "skipped"
     row.skip_reason = "manual_skip"

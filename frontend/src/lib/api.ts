@@ -188,7 +188,9 @@ export async function createApiToken(
     method: "POST",
     body: JSON.stringify({
       name,
-      ...(expiresInDays ? { expires_in_days: expiresInDays } : {}),
+      ...(expiresInDays !== undefined && expiresInDays !== null
+        ? { expires_in_days: expiresInDays }
+        : {}),
     }),
   });
 }
@@ -275,7 +277,12 @@ function parseSseBlock(block: string): StudySSEEvent | null {
     return null;
   }
 
-  const parsed: unknown = JSON.parse(dataLines.join("\n"));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(dataLines.join("\n"));
+  } catch {
+    return null;
+  }
   if (eventName === "stage") {
     return { event: "stage", data: parsed as { stage: string; message: string } };
   }
@@ -300,21 +307,40 @@ function parseSseBlock(block: string): StudySSEEvent | null {
   return null;
 }
 
+export type StreamStudyActionType = "answer" | "reveal" | "ask" | "tradeoff";
+
 export async function* streamStudyAction(
   sessionId: string,
-  action: "answer" | "reveal",
-  answerText?: string,
+  action: StreamStudyActionType,
+  text?: string,
+  conceptId?: string,
+  signal?: AbortSignal,
 ): AsyncGenerator<StudySSEEvent, void, void> {
-  const path =
-    action === "answer"
-      ? `/api/v1/sessions/${encodeURIComponent(sessionId)}/answer/stream`
-      : `/api/v1/sessions/${encodeURIComponent(sessionId)}/reveal/stream`;
+  const encodedId = encodeURIComponent(sessionId);
+  let path: string;
+  let bodyPayload: Record<string, string> | undefined;
+
+  if (action === "answer") {
+    path = `/api/v1/sessions/${encodedId}/answer/stream`;
+    bodyPayload = { answer: text ?? "" };
+  } else if (action === "reveal") {
+    path = `/api/v1/sessions/${encodedId}/reveal/stream`;
+  } else if (action === "ask") {
+    path = `/api/v1/sessions/${encodedId}/ask/stream`;
+    bodyPayload = conceptId
+      ? { question: text ?? "", concept_id: conceptId }
+      : { question: text ?? "" };
+  } else {
+    path = `/api/v1/sessions/${encodedId}/tradeoff/stream`;
+    bodyPayload = conceptId ? { concept_id: conceptId } : undefined;
+  }
 
   const resp = await fetch(`${resolveApiBaseUrl()}${path}`, {
     method: "POST",
     credentials: "include",
-    headers: action === "answer" ? { "Content-Type": "application/json" } : undefined,
-    body: action === "answer" ? JSON.stringify({ answer: answerText ?? "" }) : undefined,
+    signal,
+    headers: bodyPayload ? { "Content-Type": "application/json" } : undefined,
+    body: bodyPayload ? JSON.stringify(bodyPayload) : undefined,
   });
 
   if (!resp.ok) {
@@ -327,14 +353,16 @@ export async function* streamStudyAction(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let streamCompleted = false;
 
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
+        streamCompleted = true;
         break;
       }
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
       let separatorIdx = buffer.indexOf("\n\n");
       while (separatorIdx !== -1) {
@@ -358,6 +386,9 @@ export async function* streamStudyAction(
       }
     }
   } finally {
+    if (!streamCompleted) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }
