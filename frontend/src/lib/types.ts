@@ -11,7 +11,8 @@ export type TurnType =
   | "grade_feedback"
   | "deep_explain_code"
   | "deep_explain_fundamental"
-  | "tradeoff_extra";
+  | "tradeoff_extra"
+  | "followup_qa";
 
 export interface CurrentUser {
   id: string;
@@ -168,6 +169,7 @@ export interface RubricResultData {
   feedback_summary?: string;
   citations_unverified?: boolean;
   stripped_hallucinated_ids?: string[];
+  question?: string;
 }
 
 export interface TokenUsageData {

@@ -300,21 +300,38 @@ function parseSseBlock(block: string): StudySSEEvent | null {
   return null;
 }
 
+export type StreamStudyActionType = "answer" | "reveal" | "ask" | "tradeoff";
+
 export async function* streamStudyAction(
   sessionId: string,
-  action: "answer" | "reveal",
-  answerText?: string,
+  action: StreamStudyActionType,
+  text?: string,
+  conceptId?: string,
 ): AsyncGenerator<StudySSEEvent, void, void> {
-  const path =
-    action === "answer"
-      ? `/api/v1/sessions/${encodeURIComponent(sessionId)}/answer/stream`
-      : `/api/v1/sessions/${encodeURIComponent(sessionId)}/reveal/stream`;
+  const encodedId = encodeURIComponent(sessionId);
+  let path: string;
+  let bodyPayload: Record<string, string> | undefined;
+
+  if (action === "answer") {
+    path = `/api/v1/sessions/${encodedId}/answer/stream`;
+    bodyPayload = { answer: text ?? "" };
+  } else if (action === "reveal") {
+    path = `/api/v1/sessions/${encodedId}/reveal/stream`;
+  } else if (action === "ask") {
+    path = `/api/v1/sessions/${encodedId}/ask/stream`;
+    bodyPayload = conceptId
+      ? { question: text ?? "", concept_id: conceptId }
+      : { question: text ?? "" };
+  } else {
+    path = `/api/v1/sessions/${encodedId}/tradeoff/stream`;
+    bodyPayload = conceptId ? { concept_id: conceptId } : undefined;
+  }
 
   const resp = await fetch(`${resolveApiBaseUrl()}${path}`, {
     method: "POST",
     credentials: "include",
-    headers: action === "answer" ? { "Content-Type": "application/json" } : undefined,
-    body: action === "answer" ? JSON.stringify({ answer: answerText ?? "" }) : undefined,
+    headers: bodyPayload ? { "Content-Type": "application/json" } : undefined,
+    body: bodyPayload ? JSON.stringify(bodyPayload) : undefined,
   });
 
   if (!resp.ok) {

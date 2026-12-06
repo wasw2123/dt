@@ -33,7 +33,8 @@ _TURN_TITLES: dict[str, tuple[str, str]] = {
         "2차 심화 — 선행 기본기 원리 분해 (deep_explain_fundamental)",
         "red",
     ),
-    "tradeoff_extra": ("트레이드오프 보충 설명", "blue"),
+    "tradeoff_extra": ("실무 트레이드오프 보충 (tradeoff_extra)", "blue"),
+    "followup_qa": ("자유 질문 · 답변 (/ask)", "green"),
 }
 
 
@@ -193,6 +194,15 @@ def render_turn(
             body_parts.append(
                 "[yellow][출처 미검증] 검색된 공식 문서 출처와 일치하는 인용이 없습니다.[/yellow]"
             )
+    elif turn.turn_type == "followup_qa":
+        asked_q = (
+            str(turn.rubric_result.get("question") or "").strip()
+            if isinstance(turn.rubric_result, dict)
+            else ""
+        )
+        if asked_q:
+            body_parts.append(f"[bold green]질문:[/bold green] {escape(asked_q)}")
+        body_parts.append(escape(turn.content))
     else:
         body_parts.append(escape(turn.content))
 

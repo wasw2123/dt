@@ -156,7 +156,7 @@ def run_study_loop(
     while state.status == "active":
         try:
             raw_input = ask(
-                "\n답변 입력 (/multi: 여러 줄, /reveal: 해설, /abandon: 포기, /quit: 중단) > "
+                "\n입력 (/ask <질문>, /tradeoff, /multi, /reveal, /abandon, /quit) > "
             )
         except (KeyboardInterrupt, EOFError):
             console.print(
@@ -168,8 +168,8 @@ def run_study_loop(
         cleaned = raw_input.strip()
         if not cleaned:
             console.print(
-                "[dim]답변을 입력하거나 /multi(여러 줄), /reveal(해설), "
-                "/abandon(포기), /quit(중단)을 입력하세요.[/dim]"
+                "[dim]답변 또는 /ask <질문>, /tradeoff, /multi, /reveal, "
+                "/abandon, /quit을 입력하세요.[/dim]"
             )
             continue
 
@@ -188,6 +188,33 @@ def run_study_loop(
                 "항목은 대기열(pending)로 복원되었습니다.[/yellow]"
             )
             return state
+
+        if lowered.startswith("/ask"):
+            followup_q = cleaned[4:].strip()
+            if not followup_q:
+                console.print("[dim]사용법: /ask <궁금한 질문 내용>[/dim]")
+                continue
+            sanitized_q, masked_q = mask_secrets_in_text(followup_q)
+            if masked_q > 0:
+                console.print(
+                    f"[yellow][INFO] 질문 내 민감정보 패턴 {masked_q}건을 "
+                    "로컬에서 마스킹했습니다.[/yellow]"
+                )
+            state = client.ask_followup(state.session_id, sanitized_q)
+            for turn in state.new_turns:
+                render_turn(console, turn, concept_names)
+            continue
+
+        if lowered == "/tradeoff":
+            state = client.request_tradeoff(state.session_id)
+            if state.new_turns:
+                for turn in state.new_turns:
+                    render_turn(console, turn, concept_names)
+            else:
+                console.print(
+                    "[dim]이미 해당 개념의 트레이드오프 보충 설명이 생성되었습니다.[/dim]"
+                )
+            continue
 
         if lowered == "/multi" or cleaned.startswith('"""'):
             initial = ""

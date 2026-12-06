@@ -53,9 +53,14 @@ const TURN_STYLE: Record<
     badgeClass: "bg-rose-100 text-rose-900",
   },
   tradeoff_extra: {
-    title: "트레이드오프 보충",
+    title: "실무 트레이드오프 보충 (tradeoff_extra)",
     cardClass: "border-sky-200 bg-sky-50/40",
     badgeClass: "bg-sky-100 text-sky-900",
+  },
+  followup_qa: {
+    title: "자유 질문 · 답변 (/ask)",
+    cardClass: "border-emerald-200 bg-emerald-50/40",
+    badgeClass: "bg-emerald-100 text-emerald-900",
   },
 };
 
@@ -187,7 +192,11 @@ export default function StudySessionPage() {
     }
   }
 
-  async function executeStreamAction(action: "answer" | "reveal", text?: string) {
+  async function executeStreamAction(
+    action: "answer" | "reveal" | "ask" | "tradeoff",
+    text?: string,
+    conceptId?: string,
+  ) {
     if (!session || streamingStage) {
       return;
     }
@@ -195,11 +204,17 @@ export default function StudySessionPage() {
     setRateLimitedInfo(null);
     setConfirmAbandon(false);
     setStreamingDraft(null);
-    setStreamingStage(action === "answer" ? "답변 전송 중..." : "심화 해설 요청 중...");
+    const initialLabels: Record<"answer" | "reveal" | "ask" | "tradeoff", string> = {
+      answer: "답변 전송 중...",
+      reveal: "심화 해설 요청 중...",
+      ask: "자유 질문 답변 생성 중 (채점 미반영)...",
+      tradeoff: "실무 트레이드오프 보충 생성 중...",
+    };
+    setStreamingStage(initialLabels[action]);
 
     let hadError = false;
     try {
-      for await (const ev of streamStudyAction(session.session_id, action, text)) {
+      for await (const ev of streamStudyAction(session.session_id, action, text, conceptId)) {
         if (ev.event === "stage") {
           setStreamingStage(ev.data.message);
         } else if (ev.event === "delta") {
@@ -238,7 +253,7 @@ export default function StudySessionPage() {
           setErrorMsg(ev.data.detail);
         }
       }
-      if (action === "answer" && !hadError) {
+      if ((action === "answer" || action === "ask") && !hadError) {
         setAnswer("");
       }
     } catch (err) {
@@ -255,21 +270,42 @@ export default function StudySessionPage() {
     }
   }
 
-  function handleAnswerSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const cleaned = answer.trim();
+  function submitTextAsAnswerOrAsk(raw: string) {
+    const cleaned = raw.trim();
     if (!cleaned) {
+      return;
+    }
+    if (cleaned.toLowerCase().startsWith("/ask ")) {
+      const q = cleaned.slice(5).trim();
+      if (q) {
+        void executeStreamAction("ask", q);
+      }
       return;
     }
     void executeStreamAction("answer", cleaned);
   }
 
+  function handleAnswerSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    submitTextAsAnswerOrAsk(answer);
+  }
+
+  function handleAskFollowup() {
+    const raw = answer.trim();
+    const cleaned = raw.toLowerCase().startsWith("/ask ") ? raw.slice(5).trim() : raw;
+    if (!cleaned) {
+      return;
+    }
+    void executeStreamAction("ask", cleaned);
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
-      const cleaned = answer.trim();
-      if (cleaned) {
-        void executeStreamAction("answer", cleaned);
+      if (session?.status === "completed") {
+        handleAskFollowup();
+      } else {
+        submitTextAsAnswerOrAsk(answer);
       }
     }
   }
@@ -284,6 +320,12 @@ export default function StudySessionPage() {
           Math.min(session.current_concept_index, session.target_concepts.length - 1)
         ] ?? null)
       : null;
+
+  const tradeoffConceptIds = new Set<string>(
+    (session?.turns ?? [])
+      .filter((t) => t.turn_type === "tradeoff_extra")
+      .map((t) => t.concept_id),
+  );
 
   function renderTurn(turn: StudyTurnItem) {
     if (turn.turn_type === "user_answer") {
@@ -327,7 +369,31 @@ export default function StudySessionPage() {
           <span className="font-mono text-[11px] text-slate-500">{conceptTitle}</span>
         </div>
 
+        {turn.turn_type === "followup_qa" && turn.rubric_result?.question && (
+          <div className="mt-3 rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-slate-800">
+            <span className="font-semibold text-emerald-900">질문: </span>
+            <span className="whitespace-pre-wrap">{turn.rubric_result.question}</span>
+          </div>
+        )}
+
         <MarkdownContent content={turn.content} className="mt-3" />
+
+        {turn.turn_type === "grade_feedback" &&
+          turn.rubric_result?.grade === "pass" &&
+          session &&
+          session.status !== "abandoned" &&
+          !tradeoffConceptIds.has(turn.concept_id) && (
+            <div className="mt-3">
+              <button
+                type="button"
+                disabled={streamingStage !== null}
+                onClick={() => void executeStreamAction("tradeoff", undefined, turn.concept_id)}
+                className="cursor-pointer rounded-md border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-900 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                실무 트레이드오프 더 보기
+              </button>
+            </div>
+          )}
 
         {turn.turn_type === "grade_feedback" && turn.rubric_result && (
           <div className="mt-3 space-y-1.5 rounded-lg border border-slate-200 bg-white p-3 text-xs">
@@ -541,6 +607,18 @@ export default function StudySessionPage() {
                     >
                       <StatusBadge status={c.current_status} />
                       <span className="font-medium text-slate-900">{c.name}</span>
+                      {!tradeoffConceptIds.has(c.concept_id) && (
+                        <button
+                          type="button"
+                          disabled={streamingStage !== null}
+                          onClick={() =>
+                            void executeStreamAction("tradeoff", undefined, c.concept_id)
+                          }
+                          className="ml-1 cursor-pointer rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-50"
+                        >
+                          트레이드오프+
+                        </button>
+                      )}
                     </span>
                   ))}
                 </div>
@@ -584,40 +662,71 @@ export default function StudySessionPage() {
             <div ref={bottomRef} />
           </div>
 
-          {session && session.status === "active" && (
+          {session && (session.status === "active" || session.status === "completed") && (
             <form
-              onSubmit={handleAnswerSubmit}
+              onSubmit={
+                session.status === "completed"
+                  ? (e) => {
+                      e.preventDefault();
+                      handleAskFollowup();
+                    }
+                  : handleAnswerSubmit
+              }
               className="border-t border-slate-200 bg-slate-50/70 p-4"
             >
               <label htmlFor="study-answer" className="block text-xs font-semibold text-slate-700">
-                답변 입력 (Cmd/Ctrl + Enter로 제출)
+                {session.status === "completed"
+                  ? "추가 자유 질문 (/ask — 이해도·채점 변경 없음, Cmd/Ctrl + Enter)"
+                  : "답변 또는 자유 질문 입력 (Cmd/Ctrl + Enter로 제출, `/ask ` 접두사는 채점 없이 질문)"}
               </label>
               <textarea
                 id="study-answer"
-                rows={4}
+                rows={session.status === "completed" ? 2 : 4}
                 disabled={streamingStage !== null}
                 value={answer}
                 onChange={(e) => setAnswer(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="핵심 동작 원리, 예외 조건, 트레이드오프를 본인 말로 직접 설명해 보세요."
+                placeholder={
+                  session.status === "completed"
+                    ? "완료된 코드·개념에 대해 추가로 궁금한 점을 질문해 보세요."
+                    : "핵심 동작 원리, 예외 조건, 트레이드오프를 본인 말로 직접 설명해 보세요. 궁금한 점은 '질문하기 (/ask)'로 채점 없이 물어볼 수 있습니다."
+                }
                 className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white p-3 text-sm text-slate-900 focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
               />
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  disabled={streamingStage !== null}
-                  onClick={() => void executeStreamAction("reveal")}
-                  className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  모름 / 해설 먼저 보기 (/reveal)
-                </button>
-                <button
-                  type="submit"
-                  disabled={streamingStage !== null || !answer.trim()}
-                  className="cursor-pointer rounded-lg bg-slate-900 px-5 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {streamingStage ? "채점 처리 중..." : "답변 제출"}
-                </button>
+                {session.status === "active" ? (
+                  <button
+                    type="button"
+                    disabled={streamingStage !== null}
+                    onClick={() => void executeStreamAction("reveal")}
+                    className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    모름 / 해설 먼저 보기 (/reveal)
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-slate-500">
+                    세션이 완료되었습니다. 자유 질문은 이해도에 영향을 주지 않습니다.
+                  </span>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={streamingStage !== null || !answer.trim()}
+                    onClick={handleAskFollowup}
+                    className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-900 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    질문하기 (/ask)
+                  </button>
+                  {session.status === "active" && (
+                    <button
+                      type="submit"
+                      disabled={streamingStage !== null || !answer.trim()}
+                      className="cursor-pointer rounded-lg bg-slate-900 px-5 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {streamingStage ? "처리 중..." : "답변 제출"}
+                    </button>
+                  )}
+                </div>
               </div>
             </form>
           )}
