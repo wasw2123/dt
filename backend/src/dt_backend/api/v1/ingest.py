@@ -24,8 +24,9 @@ from dt_backend.services.github_webhook import (
 from dt_backend.services.ingest_service import IngestService, IngestValidationError
 from dt_backend.services.llm_client import LLMClient, LLMClientError
 from dt_backend.services.rate_limiter import enforce_demo_llm_rate_limit
-from dt_shared.sanitizer import mask_secrets_in_text
+from dt_shared.sanitizer import SanitizePolicy, mask_secrets_in_text, sanitize_diff
 from dt_shared.schemas import (
+    DEFAULT_MAX_DIFF_LINES,
     MAX_DIFF_CHARS,
     MAX_NOTE_CHARS,
     CodeIngestRequest,
@@ -180,12 +181,18 @@ async def ingest_web_input(
                     ),
                 ) from exc
 
+            # Pre-sanitize BEFORE CommitIngestRequest so 200-512 KiB commits with lockfiles
+            # drop excluded files cleanly instead of failing max_length=200_000 validation.
+            pre_sanitized, _ = sanitize_diff(
+                diff_text,
+                policy=SanitizePolicy(max_lines=DEFAULT_MAX_DIFF_LINES),
+            )
             req = CommitIngestRequest(
                 repo_name=repo_name,
                 commit_sha=sha,
                 commit_message=f"GitHub commit {sha[:8]}",
                 user_note=payload.user_note.strip() if payload.user_note else None,
-                diff_text=diff_text,
+                diff_text=pre_sanitized[:MAX_DIFF_CHARS],
             )
             return await _ingest_service.ingest_commit(
                 db, llm, embedder, current_user, req, source_type="web_input"

@@ -349,6 +349,26 @@ async def test_m2_1_webhook_hmac_redis_queue_two_stage_filter_and_demo_cleanup()
                         "+    data = r.json()\n"
                         "+    return data\n"
                     ),
+                    # Commit E: ~260 KiB diff (> MAX_DIFF_CHARS=200_000) with uv.lock + source
+                    "5555555e": (
+                        "diff --git a/uv.lock b/uv.lock\n"
+                        "--- a/uv.lock\n"
+                        "+++ b/uv.lock\n"
+                        "@@ -1,1 +1,2800 @@\n"
+                        + "\n".join(
+                            f'+lock-pkg-{i} = "sha256:{"b" * 64}"' for i in range(2800)
+                        )
+                        + "\ndiff --git a/app/routes_large.py b/app/routes_large.py\n"
+                        "--- a/app/routes_large.py\n"
+                        "+++ b/app/routes_large.py\n"
+                        "@@ -1,1 +1,7 @@\n"
+                        "+import requests\n"
+                        '+TOKEN = "sk-largelocksecret1234567890abcd"\n'
+                        "+async def fetch_large():\n"
+                        "+    r = requests.get('https://api.example.com/large')\n"
+                        "+    data = r.json()\n"
+                        "+    return data\n"
+                    ),
                 }
                 fetcher = _MapCommitFetcher(diffs)
 
@@ -475,6 +495,28 @@ async def test_m2_1_webhook_hmac_redis_queue_two_stage_filter_and_demo_cleanup()
                     "docs_or_config_only": 1,
                     "all_concepts_mastered": 1,
                 }
+
+                # Commit E (~260 KiB with uv.lock): pre-masked BEFORE CommitIngestRequest validation
+                assert len(diffs["5555555e"]) > 200_000
+                async with session_factory() as db:
+                    res_e = await ingest_webhook_commit_async(
+                        db=db,
+                        llm=mock_llm,
+                        embedder=embedder,
+                        fetcher=fetcher,
+                        owner_email=owner_email,
+                        repo_name="wasw2123/03-deep_teaching",
+                        commit_sha="5555555e",
+                        commit_message="large lockfile + blocking call",
+                    )
+                    assert res_e.status == "ingested"
+                    stored_e = await db.scalar(
+                        select(IngestedItem).where(IngestedItem.commit_sha == "5555555e")
+                    )
+                    assert stored_e is not None
+                    assert "lock-pkg-0" not in stored_e.sanitized_diff
+                    assert "sk-largelocksecret1234567890abcd" not in stored_e.sanitized_diff
+                    assert "fetch_large" in stored_e.sanitized_diff
 
         # ----------------------------------------------------------------------
         # 3. Expired Demo User Cleanup Task (`ON DELETE CASCADE` verified)

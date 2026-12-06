@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     demo_session_ttl_hours: int = 24
     demo_rate_limit_per_hour: int = 10
     demo_rate_limit_per_day: int = 30
+    auth_rate_limit_per_15m: int = 15
 
     log_format: Literal["json", "console"] = "json"
     log_level: str = "INFO"

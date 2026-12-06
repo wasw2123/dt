@@ -28,7 +28,10 @@ from dt_backend.models import (
     UserConceptMastery,
 )
 from dt_backend.seeds.loader import load_all_seeds
-from dt_backend.services.embedding_client import OllamaEmbeddingClient
+from dt_backend.services.embedding_client import (
+    DeterministicHashEmbeddingClient,
+    OllamaEmbeddingClient,
+)
 from dt_backend.services.llm_client import LLMClientError, MockLLMClient
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -664,5 +667,133 @@ async def test_m1_5_four_paths_postgres_saver_restart_idor_and_row_lock() -> Non
                     assert all(c["recent_feedback_count"] == 0 for c in m_other["concepts"])
         finally:
             await engine2.dispose()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_b_plan_study_session_injects_concept_scoped_diff_context() -> None:
+    settings = Settings()
+    db_url = settings.test_database_url
+    _ensure_migrated(db_url)
+
+    engine = build_engine(db_url)
+    session_factory = build_session_factory(engine)
+    embedder = DeterministicHashEmbeddingClient()
+
+    seen_prompts: dict[str, list[str]] = {"brief_explain": [], "question": []}
+
+    def llm_responder(sys_prompt: str, user_prompt: str, _tier: str) -> str:
+        if "간결하고 정확하게 설명" in sys_prompt:
+            seen_prompts["brief_explain"].append(user_prompt)
+            return "Redis Lua 슬라이딩 윈도우 핵심 원리 요약입니다."
+        if "출제자" in sys_prompt:
+            seen_prompts["question"].append(user_prompt)
+            return "ZREMRANGEBYSCORE와 ZADD를 Lua 스크립트로 묶는 이유를 설명하세요."
+        raise AssertionError(f"Unexpected prompt: {sys_prompt}")
+
+    app = create_app(
+        settings=Settings(database_url=db_url),
+        engine=engine,
+        llm_client=MockLLMClient(responder=llm_responder),
+        embedding_client=embedder,
+    )
+
+    raw_token, token_prefix, token_hash = generate_api_token()
+    try:
+        async with session_factory() as db:
+            await db.execute(
+                text("TRUNCATE TABLE doc_chunks, concepts, users RESTART IDENTITY CASCADE")
+            )
+            user = User(email="bplan-scope@deep-teaching.local", auth_provider="local")
+            concept = Concept(
+                slug="redis-lua-rate-limiting",
+                domain="cache-queue",
+                name="Redis Lua 기반 레이트 리미팅",
+                summary="Lua 스크립트로 ZSET 슬라이딩 윈도우를 원자적으로 실행한다.",
+                prerequisites=[],
+                is_seed=False,
+            )
+            db.add_all([user, concept])
+            await db.flush()
+            db.add(
+                ApiToken(
+                    user_id=user.id,
+                    name="bplan-scope-tok",
+                    token_prefix=token_prefix,
+                    token_hash=token_hash,
+                )
+            )
+
+            unrelated_body = "\n".join(
+                f'+SAMPLE_{i} = "UNRELATED_DEMO_SAMPLE_BODY_TOKEN_999_{i}"' for i in range(180)
+            )
+            multi_file_diff = (
+                "diff --git a/backend/src/dt_backend/services/rate_limiter.py "
+                "b/backend/src/dt_backend/services/rate_limiter.py\n"
+                "--- a/backend/src/dt_backend/services/rate_limiter.py\n"
+                "+++ b/backend/src/dt_backend/services/rate_limiter.py\n"
+                "@@ -1,2 +1,6 @@\n"
+                '+SLIDING_WINDOW_LUA = "redis.call(\'ZREMRANGEBYSCORE\', KEYS[1], 0, ARGV[1])"\n'
+                "+async def check_and_consume(ip: str) -> bool:\n"
+                "+    return True\n"
+                "diff --git a/backend/src/dt_backend/services/demo_samples.py "
+                "b/backend/src/dt_backend/services/demo_samples.py\n"
+                "--- a/backend/src/dt_backend/services/demo_samples.py\n"
+                "+++ b/backend/src/dt_backend/services/demo_samples.py\n"
+                "@@ -1,1 +1,180 @@\n"
+                f"{unrelated_body}\n"
+            )
+            item = IngestedItem(
+                id=uuid.uuid4(),
+                user_id=user.id,
+                source_type="cli_commit",
+                repo_name="wasw2123/03-deep_teaching",
+                commit_sha="bplan-scope-sha-001",
+                commit_message="add rate limiter and demo samples",
+                user_note="Lua 원자성 확인",
+                sanitized_diff=multi_file_diff,
+                file_contexts=[],
+                masking_report={},
+                extracted_concepts=[
+                    {
+                        "concept_id": str(concept.id),
+                        "slug": concept.slug,
+                        "name": concept.name,
+                        "domain": concept.domain,
+                        "mastery_status": "unknown",
+                        "regression_detected": False,
+                        "code_evidence": "backend/src/dt_backend/services/rate_limiter.py L2",
+                    }
+                ],
+                queue_status="pending",
+                priority_score=100,
+            )
+            db.add(item)
+            await db.commit()
+            item_id = item.id
+
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                res = await client.post(
+                    "/api/v1/sessions",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                    json={"ingested_item_id": str(item_id)},
+                )
+                assert res.status_code == 200, res.text
+                assert [t["turn_type"] for t in res.json()["new_turns"]] == [
+                    "brief_explain",
+                    "question",
+                ]
+
+        assert len(seen_prompts["brief_explain"]) == 1
+        assert len(seen_prompts["question"]) == 1
+        for stage_prompt in (seen_prompts["brief_explain"][0], seen_prompts["question"][0]):
+            assert "SLIDING_WINDOW_LUA" in stage_prompt
+            assert "[같은 커밋의 기타 변경 파일 요약]" in stage_prompt
+            assert "demo_samples.py" in stage_prompt
+            assert "UNRELATED_DEMO_SAMPLE_BODY_TOKEN_999" not in stage_prompt
     finally:
         await engine.dispose()

@@ -85,8 +85,9 @@ def create_app(
         resolved_limiter: DemoRateLimiter = rate_limiter or RedisSlidingWindowRateLimiter(
             resolved_settings.redis_url
         )
+        # Security: web public commit URL ingestion MUST NEVER attach owner GITHUB_API_TOKEN
         resolved_gh_fetcher: GitHubCommitFetcher = github_fetcher or HttpxGitHubCommitFetcher(
-            api_token=resolved_settings.github_api_token
+            api_token=""
         )
         rag_retriever = HybridRagRetriever()
 

@@ -4,8 +4,10 @@ import json
 
 import httpx
 import pytest
+import structlog
 from pydantic import BaseModel
 
+from dt_backend.core.logging import configure_logging
 from dt_backend.services.llm_client import LLMClientError, OpenAICompatibleLLMClient
 
 
@@ -270,3 +272,68 @@ async def test_reasoning_model_truncation_bumps_completion_budget_to_at_least_40
         res = await client.complete("sys", "usr", tier="strong", max_tokens=1100)
         assert res.content == "완전한 심화 해설입니다."
         assert seen_limits == [1100, 4096]
+
+
+async def test_llm_client_accumulates_latency_and_emits_scrubbed_structlog(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging(log_format="json", log_level="INFO")
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(request_id="req-llm-obs-001")
+
+    call_idx = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return httpx.Response(200, json=_ok_json("partial...", finish_reason="length"))
+        if call_idx == 2:
+            return httpx.Response(
+                200,
+                json=_ok_json('{"grade": "pass", "score": "bad-int"}', finish_reason="stop"),
+            )
+        return httpx.Response(
+            200,
+            json=_ok_json('{"grade": "pass", "score": 98}', finish_reason="stop"),
+        )
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = OpenAICompatibleLLMClient(
+                base_url="https://example.test/v1",
+                api_key="sk-never-log-this-llm-secret-123456",
+                backoff_seconds=(0.0,),
+                http_client=http,
+            )
+            parsed, meta = await client.complete_structured(
+                "sys", "usr", _SamplePayload, tier="strong", max_tokens=500
+            )
+            assert parsed == _SamplePayload(grade="pass", score=98)
+            assert meta.call_count == 3
+            assert isinstance(meta.latency_ms, int)
+            assert meta.latency_ms >= 0
+    finally:
+        structlog.contextvars.clear_contextvars()
+
+    raw_output = capsys.readouterr().out
+    assert "sk-never-log-this-llm-secret-123456" not in raw_output
+
+    completed_events = [
+        json.loads(line)
+        for line in raw_output.splitlines()
+        if line.strip().startswith("{") and '"llm_call_completed"' in line
+    ]
+    assert len(completed_events) == 2
+    first_ev, second_ev = completed_events
+    assert first_ev["request_id"] == "req-llm-obs-001"
+    assert first_ev["tier"] == "strong"
+    assert first_ev["model"] == "gpt-5.4-mini"
+    assert first_ev["call_count"] == 2
+    assert first_ev["retried_truncation"] is True
+    assert first_ev["prompt_tokens"] == 200
+    assert first_ev["completion_tokens"] == 80
+    assert isinstance(first_ev["latency_ms"], int) and first_ev["latency_ms"] >= 0
+    assert second_ev["retried_truncation"] is False
+    assert second_ev["call_count"] == 1
+    assert isinstance(second_ev["latency_ms"], int) and second_ev["latency_ms"] >= 0

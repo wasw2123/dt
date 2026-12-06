@@ -30,7 +30,7 @@ def _extract_origin(header_value: str | None) -> str | None:
 
 
 def _verify_cookie_csrf_origin(request: Request) -> None:
-    """Enforce Origin/Referer allowlist on cookie-authenticated state-changing requests."""
+    """Enforce fail-closed Origin/Referer allowlist on cookie-authenticated mutating requests."""
     if request.method.upper() not in _MUTATING_METHODS:
         return
     settings: Settings = request.app.state.settings
@@ -47,11 +47,14 @@ def _verify_cookie_csrf_origin(request: Request) -> None:
             )
         return
 
+    # Fail-closed: if Origin is absent, a valid allowlisted Referer origin is strictly required
     referer_origin = _extract_origin(request.headers.get("referer"))
-    if referer_origin is not None and referer_origin not in allowed:
+    if referer_origin is None or referer_origin not in allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="허용되지 않은 출처(Referer)에서의 쿠키 기반 변경 요청입니다.",
+            detail=(
+                "허용되지 않은 출처(Origin/Referer 누락 또는 불일치)의 쿠키 기반 변경 요청입니다."
+            ),
         )
 
 
