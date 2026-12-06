@@ -1,5 +1,6 @@
 """Integration tests for M3.2: X-Request-ID middleware, latency/token metrics, tenant isolation."""
 
+import json
 import os
 import subprocess
 import uuid
@@ -19,6 +20,32 @@ from dt_backend.services.llm_client import MockLLMClient
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
 BACKEND_DIR = ROOT_DIR / "backend"
+
+
+def _parse_sse_events(body: str) -> list[tuple[str, dict[str, object]]]:
+    events: list[tuple[str, dict[str, object]]] = []
+    for block in body.strip().split("\n\n"):
+        ev_name = ""
+        ev_data = ""
+        for line in block.splitlines():
+            if line.startswith("event: "):
+                ev_name = line.removeprefix("event: ").strip()
+            elif line.startswith("data: "):
+                ev_data = line.removeprefix("data: ").strip()
+        if ev_name and ev_data:
+            events.append((ev_name, json.loads(ev_data)))
+    return events
+
+
+class _CrashingStudyGraph:
+    async def ainvoke(
+        self,
+        _state_or_command: object,
+        *,
+        config: dict[str, dict[str, str]],
+    ) -> dict[str, object]:
+        del config
+        raise RuntimeError("redis://:StreamSecret88@redis:6379/0 unexpected driver crash")
 
 
 def _upgrade_test_db(db_url: str) -> None:
@@ -53,6 +80,10 @@ async def test_m3_2_request_id_headers_and_tenant_isolated_metrics() -> None:
         llm_client=MockLLMClient([]),
         embedding_client=DeterministicHashEmbeddingClient(),
     )
+
+    @app.get("/_test/crash")
+    async def _test_crash_route() -> dict[str, str]:
+        raise RuntimeError("postgresql://admin:RawCrashPass99@db/prod")
 
     alice_raw, alice_prefix, alice_hash = generate_api_token()
     bob_raw, bob_prefix, bob_hash = generate_api_token()
@@ -265,5 +296,53 @@ async def test_m3_2_request_id_headers_and_tenant_isolated_metrics() -> None:
                 bob_u_res = await client.get("/api/v1/metrics/usage?days=30", headers=bob_headers)
                 assert bob_u_res.status_code == 200
                 assert bob_u_res.json()["prompt_tokens"] == 9999
+
+                # 6) Unhandled 500 middleware returns safe JSON + matching request_id, zero secrets
+                crash_res = await client.get(
+                    "/_test/crash",
+                    headers={"X-Request-ID": "req-crash-500"},
+                )
+                assert crash_res.status_code == 500
+                assert crash_res.headers["X-Request-ID"] == "req-crash-500"
+                crash_body = crash_res.json()
+                assert crash_body["request_id"] == "req-crash-500"
+                assert "RawCrashPass99" not in crash_res.text
+                assert "postgresql://" not in crash_res.text
+                assert "Traceback" not in crash_res.text
+
+                # 7) Mid-stream SSE unexpected RuntimeError returns safe 500 error event + req ID
+                original_graph = app.state.study_graph
+                app.state.study_graph = _CrashingStudyGraph()
+                try:
+                    ans_sse = await client.post(
+                        f"/api/v1/sessions/{bob_session_id}/answer/stream",
+                        headers={**bob_headers, "X-Request-ID": "req-sse-crash-1"},
+                        json={"answer": "스트리밍 중 예외 테스트"},
+                    )
+                    assert ans_sse.status_code == 200
+                    assert "StreamSecret88" not in ans_sse.text
+                    assert "redis://" not in ans_sse.text
+                    assert "Traceback" not in ans_sse.text
+                    ans_events = _parse_sse_events(ans_sse.text)
+                    assert ans_events[0][0] == "stage"
+                    assert ans_events[-1][0] == "error"
+                    assert ans_events[-1][1]["status_code"] == 500
+                    assert ans_events[-1][1]["request_id"] == "req-sse-crash-1"
+
+                    rev_sse = await client.post(
+                        f"/api/v1/sessions/{bob_session_id}/reveal/stream",
+                        headers={**bob_headers, "X-Request-ID": "req-sse-crash-2"},
+                    )
+                    assert rev_sse.status_code == 200
+                    assert "StreamSecret88" not in rev_sse.text
+                    assert "redis://" not in rev_sse.text
+                    assert "Traceback" not in rev_sse.text
+                    rev_events = _parse_sse_events(rev_sse.text)
+                    assert rev_events[0][0] == "stage"
+                    assert rev_events[-1][0] == "error"
+                    assert rev_events[-1][1]["status_code"] == 500
+                    assert rev_events[-1][1]["request_id"] == "req-sse-crash-2"
+                finally:
+                    app.state.study_graph = original_graph
     finally:
         await engine.dispose()

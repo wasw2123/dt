@@ -15,7 +15,10 @@ from dt_backend.core.security import generate_api_token
 from dt_backend.main import create_app
 from dt_backend.models import ApiToken, Concept, IngestedItem, User, UserConceptMastery
 from dt_backend.seeds.loader import load_all_seeds
-from dt_backend.services.embedding_client import OllamaEmbeddingClient
+from dt_backend.services.embedding_client import (
+    DeterministicHashEmbeddingClient,
+    OllamaEmbeddingClient,
+)
 from dt_backend.services.llm_client import MockLLMClient
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -329,5 +332,109 @@ async def test_ingest_dual_masking_normalization_idempotency_regression_and_queu
             assert blocking_mastery.pass_streak == 0
             assert blocking_mastery.regression_flagged is True
             assert "[재발 감지]" in (blocking_mastery.last_note or "")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_b_plan_cli_2000_line_budget_and_truncation_marker_persistence() -> None:
+    settings = Settings()
+    db_url = settings.test_database_url
+    _ensure_migrated(db_url)
+
+    engine = build_engine(db_url)
+    session_factory = build_session_factory(engine)
+    embedder = DeterministicHashEmbeddingClient()
+
+    def llm_responder(_sys: str, _user_prompt: str, _tier: str) -> str:
+        return json.dumps(
+            {
+                "concepts": [
+                    {
+                        "suggested_slug": "rate-limit-lua-atomicity",
+                        "domain": "cache-queue",
+                        "name": "Redis Lua 원자적 슬라이딩 윈도우",
+                        "summary": "ZREMRANGEBYSCORE/ZCARD/ZADD를 Lua로 단일 실행한다.",
+                        "code_evidence": "src/core.py L10",
+                        "regression_risk": False,
+                        "risk_reason": None,
+                    }
+                ]
+            }
+        )
+
+    app = create_app(
+        settings=Settings(database_url=db_url),
+        engine=engine,
+        llm_client=MockLLMClient(responder=llm_responder),
+        embedding_client=embedder,
+    )
+
+    raw_token, token_prefix, token_hash = generate_api_token()
+    try:
+        async with session_factory() as db:
+            await db.execute(
+                text("TRUNCATE TABLE doc_chunks, concepts, users RESTART IDENTITY CASCADE")
+            )
+            user = User(email="bplan-cli@deep-teaching.local", auth_provider="local")
+            db.add(user)
+            await db.flush()
+            db.add(
+                ApiToken(
+                    user_id=user.id,
+                    name="bplan-cli-tok",
+                    token_prefix=token_prefix,
+                    token_hash=token_hash,
+                )
+            )
+            await db.commit()
+
+        # 1,350-line CLI diff (> 1,000 default, < 2,000 server CLI cap) with CLI truncation marker
+        core_lines = "\n".join(f"+core_val_{i} = {i}" for i in range(700))
+        big_lines = "\n".join(f"+big_val_{i} = {i}" for i in range(640))
+        cli_diff = (
+            "diff --git a/src/core.py b/src/core.py\n"
+            "--- a/src/core.py\n"
+            "+++ b/src/core.py\n"
+            "@@ -1,1 +1,700 @@\n"
+            f"{core_lines}\n"
+            "diff --git a/src/big.py b/src/big.py\n"
+            "--- a/src/big.py\n"
+            "+++ b/src/big.py\n"
+            "@@ -1,1 +1,680 @@\n"
+            f"{big_lines}\n"
+            "# ... [dt: truncated 40 lines in src/big.py]\n"
+        )
+        assert len(cli_diff.splitlines()) >= 1345
+
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                res = await client.post(
+                    "/api/v1/ingest/commit",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                    json={
+                        "repo_name": "wasw2123/03-deep_teaching",
+                        "commit_sha": "bplan-2000line-sha-001",
+                        "commit_message": "large cli diff with fair-share marker",
+                        "diff_text": cli_diff,
+                    },
+                )
+                assert res.status_code == 200, res.text
+                body = res.json()
+                assert body["masking_report"]["truncated_lines"] is True
+                assert body["masking_report"]["truncated_files"] == ["src/big.py"]
+
+        async with session_factory() as db:
+            stored = await db.scalar(
+                select(IngestedItem).where(IngestedItem.commit_sha == "bplan-2000line-sha-001")
+            )
+            assert stored is not None
+            # Must preserve > 1,300 lines (NOT re-chopped down to 1,000!)
+            assert len(stored.sanitized_diff.splitlines()) >= 1340
+            assert "# ... [dt: truncated 40 lines in src/big.py]" in stored.sanitized_diff
+            assert stored.masking_report.get("truncated_lines") is True
+            assert stored.masking_report.get("truncated_files") == ["src/big.py"]
     finally:
         await engine.dispose()

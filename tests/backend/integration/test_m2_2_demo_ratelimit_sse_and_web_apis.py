@@ -62,6 +62,24 @@ class _StubGitHubFetcher:
 
     async def fetch_commit_diff(self, repo_name: str, commit_sha: str) -> str:
         self.calls.append((repo_name, commit_sha))
+        if commit_sha == "deadbeef99":
+            # ~260 KiB diff (> MAX_DIFF_CHARS=200_000): lockfile must be stripped pre-validation!
+            lock_lines = "\n".join(
+                f'+package-entry-{i} = "sha256:{"a" * 64}"' for i in range(2800)
+            )
+            return (
+                "diff --git a/uv.lock b/uv.lock\n"
+                "--- a/uv.lock\n"
+                "+++ b/uv.lock\n"
+                "@@ -1,1 +1,2800 @@\n"
+                f"{lock_lines}\n"
+                "diff --git a/app/cors_large.py b/app/cors_large.py\n"
+                "--- a/app/cors_large.py\n"
+                "+++ b/app/cors_large.py\n"
+                "@@ -1,1 +1,4 @@\n"
+                '+SECRET = "sk-largecommitsecret1234567890ab"\n'
+                "+app.add_middleware(CORSMiddleware, allow_origins=['https://large.test'])\n"
+            )
         return (
             "diff --git a/app/cors.py b/app/cors.py\n"
             "--- a/app/cors.py\n"
@@ -139,13 +157,14 @@ async def test_m2_2_demo_isolation_csrf_ratelimit_web_ingest_history_and_sse() -
     owner_email = "owner-m22@deep-teaching.local"
     owner_password = "OwnerStrongPassword!2026"
 
-    # Set hourly demo LLM quota to 6 so we exercise exact 429 enforcement after 6 LLM calls
+    # Set hourly demo LLM quota to 6 and auth IP limit to 5 for exact 429 enforcement tests
     app = create_app(
         settings=Settings(
             database_url=db_url,
             redis_url=REDIS_M22_TEST_URL,
             demo_rate_limit_per_hour=6,
             demo_rate_limit_per_day=30,
+            auth_rate_limit_per_15m=5,
             cors_allowed_origins="http://localhost:3000,http://127.0.0.1:3000",
         ),
         engine=engine,
@@ -249,7 +268,8 @@ async def test_m2_2_demo_isolation_csrf_ratelimit_web_ingest_history_and_sse() -
                     )
                 ).status_code == 404
 
-                # 4) CSRF Origin defense on cookie-authenticated POSTs (evil & null -> 403)
+                # 4) Fail-Closed CSRF defense on cookie-authenticated POSTs
+                # (evil/null Origin, omitted Origin+Referer, untrusted Referer -> 403)
                 assert (
                     await demo_cli.post(
                         "/api/v1/ingest/web",
@@ -261,6 +281,19 @@ async def test_m2_2_demo_isolation_csrf_ratelimit_web_ingest_history_and_sse() -
                     await demo_cli.post(
                         "/api/v1/ingest/web",
                         headers={"Origin": "null"},
+                        json={"sample_id": "cors-csrf-fastapi"},
+                    )
+                ).status_code == 403
+                assert (
+                    await demo_cli.post(
+                        "/api/v1/ingest/web",
+                        json={"sample_id": "cors-csrf-fastapi"},
+                    )
+                ).status_code == 403
+                assert (
+                    await demo_cli.post(
+                        "/api/v1/ingest/web",
+                        headers={"Referer": "https://evil.example/attack"},
                         json={"sample_id": "cors-csrf-fastapi"},
                     )
                 ).status_code == 403
@@ -378,6 +411,23 @@ async def test_m2_2_demo_isolation_csrf_ratelimit_web_ingest_history_and_sse() -
                 )
                 assert owner_web.status_code == 200
 
+                # Valid allowlisted Referer (without Origin) passes CSRF + 260 KiB lockfile commit
+                # strips uv.lock BEFORE CommitIngestRequest validation and masks secrets!
+                large_gh_res = await owner_cli.post(
+                    "/api/v1/ingest/web",
+                    headers={"Referer": "http://localhost:3000/study"},
+                    json={"github_commit_url": "https://github.com/wasw2123/demo/commit/deadbeef99"},
+                )
+                assert large_gh_res.status_code == 200, large_gh_res.text
+                large_detail = await owner_cli.get(
+                    f"/api/v1/queue/{large_gh_res.json()['ingested_item_id']}"
+                )
+                assert large_detail.status_code == 200
+                large_diff_db = large_detail.json()["sanitized_diff"]
+                assert "package-entry-0" not in large_diff_db
+                assert "sk-largecommitsecret1234567890ab" not in large_diff_db
+                assert "app/cors_large.py" in large_diff_db
+
                 # Logout revokes the web session cookie in DB
                 saved_web_cookie = owner_cli.cookies.get("dt_session")
                 assert saved_web_cookie is not None
@@ -405,6 +455,28 @@ async def test_m2_2_demo_isolation_csrf_ratelimit_web_ingest_history_and_sse() -
                     headers={"Authorization": f"Bearer {owner_cli_token}"},
                 )
                 assert cli_still_valid.status_code == 200
+
+                # 9) Auth brute-force IP rate limit (limit=5; 3 used above -> #4, #5 401, #6+ 429!)
+                for _ in range(2):
+                    fail_res = await owner_cli.post(
+                        "/api/v1/auth/login",
+                        json={"email": "nonexistent@deep-teaching.local", "password": "bad"},
+                    )
+                    assert fail_res.status_code == 401
+
+                login_429 = await owner_cli.post(
+                    "/api/v1/auth/login",
+                    json={"email": owner_email, "password": owner_password},
+                )
+                assert login_429.status_code == 429
+                assert int(login_429.headers["retry-after"]) >= 1
+
+                token_login_429 = await owner_cli.post(
+                    "/api/v1/auth/token-login",
+                    json={"api_token": owner_cli_token},
+                )
+                assert token_login_429.status_code == 429
+                assert int(token_login_429.headers["retry-after"]) >= 1
     finally:
         r_client.flushdb()
         r_client.close()
