@@ -39,7 +39,7 @@ def _upgrade_test_db(db_url: str) -> None:
 
 @pytest.mark.integration
 async def test_rag_eval_25_golden_cases_hybrid_vs_vector_only() -> None:
-    """Evaluate Hybrid RRF vs Vector-only globally (domain=None, all 23 chunks) on 25 cases."""
+    """Evaluate Hybrid RRF vs Vector-only globally (domain=None, expanded corpus) on 25 cases."""
     settings = Settings()
     db_url = settings.test_database_url
     _upgrade_test_db(db_url)
@@ -56,12 +56,13 @@ async def test_rag_eval_25_golden_cases_hybrid_vs_vector_only() -> None:
                 text("TRUNCATE TABLE doc_chunks, concepts, users RESTART IDENTITY CASCADE")
             )
             await db.commit()
-            await load_all_seeds(db, embedder, owner_email=None)
+            seed_summary = await load_all_seeds(db, embedder, owner_email=None)
+            total_chunks = seed_summary.doc_chunks_upserted
 
         results: list[RagCaseResult] = []
         async with session_factory() as db:
             for case in cases:
-                # Search across ALL 23 chunks globally (domain=None) for a rigorous benchmark
+                # Search across ALL chunks globally (domain=None) for a rigorous benchmark
                 hybrid_hits = await retriever.retrieve(
                     db, embedder, case.rag_query, domain=None, top_k=5
                 )
@@ -92,7 +93,8 @@ async def test_rag_eval_25_golden_cases_hybrid_vs_vector_only() -> None:
 
         summary = compute_rag_metrics(results)
         print(
-            f"\n[RAG EVAL 25 CASES | GLOBAL 23 CHUNKS]\n"
+            f"\n[RAG EVAL 25 CASES | GLOBAL {total_chunks} CHUNKS | "
+            f"BM25 CACHE hits={retriever.bm25_cache_hits} misses={retriever.bm25_cache_misses}]\n"
             f"  Hybrid RRF : R@1={summary.hybrid_recall_at_1:.1%} "
             f"R@3={summary.hybrid_recall_at_3:.1%} "
             f"R@5={summary.hybrid_recall_at_5:.1%} MRR={summary.hybrid_mrr:.4f}\n"
@@ -109,5 +111,8 @@ async def test_rag_eval_25_golden_cases_hybrid_vs_vector_only() -> None:
         assert summary.hybrid_mrr >= summary.vector_mrr - 0.05, (
             f"Hybrid MRR regressed significantly vs vector-only: {summary}"
         )
+        # Verify BM25 in-memory cache reused the index across all 25 queries (1 miss, 24 hits)
+        assert retriever.bm25_cache_misses == 1
+        assert retriever.bm25_cache_hits == len(cases) - 1
     finally:
         await engine.dispose()

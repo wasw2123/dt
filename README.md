@@ -37,7 +37,7 @@ flowchart LR
 - **3종 수집 경로 & 이중 마스킹 (`dt-shared`)**: 로컬 `dt` CLI(`dt commit`, `dt code`), GitHub Webhook(`X-Hub-Signature-256` 상수 시간 검증 + Celery 워커), 웹 직접 입력(샘플 diff · 공개 GitHub 커밋 URL · 코드 붙여넣기). `.env`/키/락파일 제외, 시크릿 정규식 이중 마스킹, 티어·파일별 균등 줄 수 배분(기본 1,000줄, 서버 최대 2,000줄).
 - **2단계 노이즈 필터링 & 개념별 스코프 컨텍스트**: Webhook 사소 커밋(5줄 미만/문서 전용) 및 최근 `pass` 개념 전용 커밋 자동 스킵. 다중 파일 커밋 학습 시 각 개념의 `code_evidence`에 매칭된 파일·AST 함수 맥락을 최우선 주입.
 - **LangGraph 적응형 2단계 심화 루프**: `unknown`/`fail`은 핵심 요약 후 질문, `partial`/`pass`는 진단 질문 선출제. 오답 또는 `/reveal` 시 **1차 코드 맥락 상세 해설 → 2차 선행 기본기 원리 분해** 후 재검증(최대 2회 상한). `AsyncPostgresSaver` 체크포인터로 CLI↔웹 세션 중단·재개 영속화.
-- **근거 검증 하이브리드 RAG**: `PostgreSQL FTS(GIN) + BM25Okapi + pgvector(HNSW)` RRF($k=60$) 병합. LLM이 `retrieved_docs`에 없는 `chunk_id`를 인용하면 Pydantic 검증기(`verify_rubric_citations`)가 즉시 차단·재요청.
+- **근거 검증 하이브리드 RAG**: `PostgreSQL FTS(GIN) + 지문 캐시 BM25Okapi + pgvector(HNSW)` RRF($k=60$) 병합(5개 도메인 공식 문서 41청크). LLM이 `retrieved_docs`에 없는 `chunk_id`를 인용하면 Pydantic 검증기(`verify_rubric_citations`)가 즉시 차단·재요청. 질문 출제 시 숨김 채점 체크리스트(`expected_criteria`)를 동시 생성해 `partial` 누락 채점 정밀도를 보강.
 - **비로그인 격리 데모 & 관측성**: 24시간 격리 데모 계정 + Redis Lua 원자적 슬라이딩 윈도우 Rate Limit(`429` + `Retry-After`) + 사전 생성 미리보기 열람. 전 요청 `X-Request-ID` 바인딩, 민감정보 스크러빙 `structlog` JSON 로그, 세션/사용자별 토큰·지연·추정 비용 집계 API(`/api/v1/metrics/*`).
 
 ---
@@ -149,7 +149,9 @@ curl http://127.0.0.1:8000/health
   - 현재 학습 중인 개념의 `code_evidence`에 매칭되는 파일을 상단에 고정·강조 표시하며, 줄 수 절단 시 부분 절단 파일 및 상한 정보를 표시합니다.
 - **우측 패널**: 실시간 토큰 단위 SSE 스트리밍 적응형 학습 대화 (XSS-safe React Markdown 및 코드 블록 복사 지원)
   - 답변 입력 후 **`답변 제출`** 버튼 또는 `Cmd/Ctrl + Enter`로 채점 요청
+  - 채점·이해도 변경 없이 궁금한 점만 물어보려면 **`질문하기 (/ask)`** 버튼 클릭(또는 `/ask ...` 입력)
   - 바로 해설이 필요하면 **`모름 / 해설 먼저 보기 (/reveal)`** 클릭
+  - 통과(`pass`) 카드 또는 완료 화면에서 **`실무 트레이드오프 더 보기`** 버튼으로 한 단계 깊은 운영 한계·트레이드오프(`tradeoff_extra`)를 온디맨드 조회
   - 진행 중인 세션을 포기하고 대기열로 되돌리려면 상단 **`세션 중단`** 버튼(2단계 확인)을 클릭합니다.
   - 일시적 오류가 발생해도 작성 중이던 답변 텍스트는 지워지지 않고 유지됩니다.
   - 채점 피드백 카드에서 `정확히 설명한 요소`, `누락된 요소`, `오개념`, 검증된 `공식 문서 근거 (Citation)` 링크를 확인할 수 있으며, 완료된 세션 하단에서는 단계별·모델별 토큰/지연/추정 비용 요약을 함께 조회합니다.
@@ -238,6 +240,8 @@ dt metrics --session <SESSION_UUID>
 
 #### 터미널 학습 세션 내 입력 명령
 - **일반 텍스트 입력**: 한 줄 답변 제출 (로컬에서 민감정보 1차 마스킹 후 서버 전송 및 루브릭 채점)
+- `/ask <질문>`: **자유 후속 질문** (채점·이해도·심화 단계를 변경하지 않고 공식 문서·코드 맥락 기반 답변만 조회)
+- `/tradeoff`: 현재(또는 직전 통과) 개념의 **실무 트레이드오프 보충 설명**(`tradeoff_extra`) 온디맨드 요청
 - `/multi` (또는 `"""`로 시작): **여러 줄 답변 입력 모드** 진입 (`"""`, `/end`, 또는 빈 줄 2회로 제출)
 - `/reveal` (또는 `reveal`, `모름`): 채점 없이 다음 심화 해설 요청
 - `/abandon`: 진행 중인 학습 세션을 포기하고 해당 항목을 대기열(`pending`)로 복원
@@ -328,21 +332,21 @@ curl -H "Authorization: Bearer $DT_API_TOKEN" \
 
 | 평가 영역 | 지표 | 목표치 | 실측치 | 비고 |
 |---|---|---:|---:|---|
-| **하이브리드 RAG** (전역 23청크, 도메인 필터 미적용) | **Recall@1 / Recall@5** | — | **88.0% / 100.0%** | 벡터 단독 `80.0% / 96.0%` 대비 `+8.0%p / +4.0%p` |
-| **하이브리드 RAG** | **MRR** | — | **0.9280** | 벡터 단독 `0.8613` 대비 `+0.0667` (4승 1패 20무) |
-| **LLM 루브릭 채점** (`gpt-5.5`, 25건) | **채점 일치율** | ≥ 85.0% | **88.0% (22/25)** | 1차 기준선 `76.0%` → 프롬프트 보강 후 `+12.0%p` 개선 |
+| **하이브리드 RAG** (전역 41청크, 도메인 필터 미적용) | **Recall@1 / Recall@3 / Recall@5** | — | **80.0% / 96.0% / 96.0%** | 벡터 단독 `72.0% / 88.0% / 92.0%` 대비 `+8.0%p / +8.0%p / +4.0%p` (BM25 캐시 24/25 히트) |
+| **하이브리드 RAG** | **MRR** | — | **0.8667** | 벡터 단독 `0.7967` 대비 `+0.0700` (5승 2패 18무) |
+| **LLM 루브릭 채점** (`gpt-5.5` + `expected_criteria`, 25건) | **채점 일치율** | ≥ 85.0% | **96.0% (24/25)** | `pass 9/9`, `partial 7/8`, `fail 8/8` (`partial` 5/8 → 7/8 개선) |
 | **LLM 루브릭 채점** | **오답→정답 오탐률 (FPR)** | < 5.0% | **0.0% (0/8)** | 오개념 함정 8건 전수 차단 |
-| **Citation 검증** | **Citation 근거율** | ≥ 95.0% | **97.6% (41/42)** | 환각 ID 1건 검증기 차단, 출처 미검증 케이스 0건 |
+| **Citation 검증** | **Citation 근거율** | ≥ 95.0% | **100.0% (30/30)** | 환각 ID 0건, 출처 미검증 케이스 0건, p50 `5,979ms` / p95 `8,029ms` |
 
 ### 검증 명령어 (GitHub Actions CI 자동화: [`.github/workflows/ci.yml`](.github/workflows/ci.yml))
 ```bash
 # 정적 보안·품질 린트 (ruff S + B + ANN401 + ASYNC)
 uv run ruff check --select S,B,ANN401,ASYNC,UP,F,E,W,I packages backend cli tests
 
-# 단위 · 공유 · CLI · 평가 메트릭 테스트 (93건, DB/네트워크 불필요)
+# 단위 · 공유 · CLI · 평가 메트릭 테스트 (96건, DB/네트워크 불필요)
 uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
 
-# 통합 테스트 (12건, PostgreSQL + Redis + Ollama bge-m3)
+# 통합 테스트 (13건, PostgreSQL + Redis + Ollama bge-m3)
 uv run pytest -m integration -v
 
 # 라이브 정량 평가 25건 (docs/EVAL_REPORT.md 재생성)
