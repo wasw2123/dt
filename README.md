@@ -78,6 +78,9 @@ uv run --directory backend alembic upgrade head
 
 # 5개 도메인 개념(42개) + 공식 문서 청크 + 초기 이해도 시드 적재 및 API 토큰 발급
 uv run python -m dt_backend.seeds.loader --issue-token
+
+# (선택) 소유자 이메일·비밀번호 로그인용 Argon2id 비밀번호 설정
+uv run python -m dt_backend.seeds.loader --set-password
 ```
 실행이 완료되면 터미널에 아래와 같이 Personal API Token이 1회 출력됩니다.
 ```text
@@ -114,11 +117,12 @@ curl http://127.0.0.1:8000/health
 
 ### 1. 로그인 (3가지 진입 경로)
 - **비로그인 데모 즉시 체험**: 회원가입이나 토큰 없이 `비로그인 데모 시작하기`를 누르면 24시간 후 자동 삭제되는 격리 데모 계정이 생성됩니다. 사전 적재된 취약·재발 샘플 2건, 자동 스킵 집계 1건, 완료된 채점 미리보기 세션 1건을 바로 확인할 수 있습니다. (데모 계정은 시간당 10회 · 일 30회 LLM 호출 한도가 적용되며, 한도 도달 시에도 완료 샘플 미리보기는 계속 열람할 수 있습니다.)
-- **소유자 로그인 — API 토큰**: 2단계에서 발급받은 `dt_live_...` 토큰을 입력해 `HttpOnly` 웹 세션 쿠키(서버 측 7일 만료)를 발급받습니다. 웹에서 로그아웃해도 CLI용 `dt_live_...` 토큰은 폐기되지 않습니다.
-- **소유자 로그인 — 이메일·비밀번호**: Argon2id 해시가 등록된 소유자 계정으로 로그인합니다.
+- **소유자 로그인 — API 토큰**: 2단계에서 발급받은 `dt_live_...` 토큰을 입력해 `HttpOnly` 웹 세션 쿠키(서버 측 7일 만료)를 발급받습니다. 웹에서 로그아웃해도 CLI용 `dt_live_...` 토큰은 폐기되지 않습니다. 로그인 후 대시보드 상단 **`API 토큰 관리`** 버튼에서 CLI용 Personal API Token을 추가 발급·조회·즉시 폐기할 수 있습니다.
+- **소유자 로그인 — 이메일·비밀번호**: `uv run python -m dt_backend.seeds.loader --set-password`로 Argon2id 비밀번호를 설정한 소유자 계정으로 로그인합니다.
 
-### 2. 대시보드 3블록 구성
-1. **우선 학습 대기열 (`대기` / `완료` / `자동 스킵` 탭)**
+### 2. 대시보드 구성
+- **최근 30일 LLM 사용량 요약 바**: 대시보드 상단에서 본인 계정의 최근 30일 LLM 호출 수, 입출력 토큰, 평균 지연 시간, 추정 비용(USD)을 바로 확인합니다.
+1. **우선 학습 대기열 (`대기` / `완료` / `스킵` 탭)**
    - 우선순위 점수순으로 항목이 정렬됩니다.
      - `P100`: CLI 메모(`--msg`) 포함 항목
      - `P85`: 수동 수집 항목(메모 없는 `dt commit`/`dt code`/웹 직접 입력)
@@ -126,7 +130,7 @@ curl http://127.0.0.1:8000/health
      - `P60`: 미학습(`unknown`) 또는 오답(`fail`) 개념
      - `P40`: 부분 이해(`partial`) 개념
      - `P20`: 복습 주기 도래(`pass` + `next_review_at <= 현재 시각`)
-   - 각 항목의 `학습 시작` / `학습 재개` / `결과 보기` 버튼으로 학습 세션 화면으로 이동합니다.
+   - 각 항목의 `학습 시작` / `학습 재개` / `결과 보기` 버튼으로 학습 세션 화면으로 이동하며, 당장 보지 않을 항목은 **`넘기기`**로 `수동 스킵` 처리하고 스킵 탭에서 **`복원`**으로 대기열에 되돌릴 수 있습니다.
 2. **영역 · 개념별 이해도 현황 (`○ / △ / × / ?`)**
    - 5개 도메인(`python-async`, `db-sql`, `http-security`, `cache-queue`, `llm-rag`) 및 상태 필터로 개념을 조회합니다.
    - 개념 카드를 클릭하면 우측 **개념 상세 · 과거 이력 드로어**가 열려 선행 개념, 연속 통과 횟수, 다음 복습일, 연관 커밋, 과거 채점 피드백과 공식 문서 출처를 확인할 수 있습니다.
@@ -140,12 +144,15 @@ curl http://127.0.0.1:8000/health
 - **코드·Diff 붙여넣기**: 파일명(언어 추론용)과 코드 또는 unified diff 직접 입력
 
 ### 4. 학습 세션 화면 (`/study/[itemId]`)
-- **좌측 패널**: 마스킹된 Diff 및 AST 함수 맥락 뷰어(줄 수 절단 시 부분 절단 파일 및 상한 정보 표시)
-- **우측 패널**: SSE 실시간 스트리밍 적응형 학습 대화
+- **좌측 패널**: 마스킹된 Diff 및 AST 함수 맥락 뷰어
+  - 다중 파일 커밋에서 파일별 아코디언 접기/펼치기, 상단 파일 바로가기 칩, 전체 접기/펼치기를 지원합니다.
+  - 현재 학습 중인 개념의 `code_evidence`에 매칭되는 파일을 상단에 고정·강조 표시하며, 줄 수 절단 시 부분 절단 파일 및 상한 정보를 표시합니다.
+- **우측 패널**: 실시간 토큰 단위 SSE 스트리밍 적응형 학습 대화 (XSS-safe React Markdown 및 코드 블록 복사 지원)
   - 답변 입력 후 **`답변 제출`** 버튼 또는 `Cmd/Ctrl + Enter`로 채점 요청
   - 바로 해설이 필요하면 **`모름 / 해설 먼저 보기 (/reveal)`** 클릭
+  - 진행 중인 세션을 포기하고 대기열로 되돌리려면 상단 **`세션 중단`** 버튼(2단계 확인)을 클릭합니다.
   - 일시적 오류가 발생해도 작성 중이던 답변 텍스트는 지워지지 않고 유지됩니다.
-  - 채점 피드백 카드에서 `정확히 설명한 요소`, `누락된 요소`, `오개념`, 검증된 `공식 문서 근거 (Citation)` 링크를 확인할 수 있습니다.
+  - 채점 피드백 카드에서 `정확히 설명한 요소`, `누락된 요소`, `오개념`, 검증된 `공식 문서 근거 (Citation)` 링크를 확인할 수 있으며, 완료된 세션 하단에서는 단계별·모델별 토큰/지연/추정 비용 요약을 함께 조회합니다.
 
 ---
 
@@ -160,15 +167,13 @@ uv tool install --force --editable ./cli
 dt version
 ```
 
-토큰과 API 서버 주소를 설정 파일(`~/.config/dt/config.toml`)에 저장하거나 환경 변수로 지정합니다.
+대화형 설정 명령(`dt init`)으로 `~/.config/dt/config.toml`을 `0600` 권한으로 자동 생성하고 `/api/v1/me` 연결 및 토큰 유효성까지 즉시 검증할 수 있습니다.
 ```bash
-mkdir -p ~/.config/dt
-cat <<'EOF' > ~/.config/dt/config.toml
-api_url = "http://localhost:8000"
-api_token = "dt_live_여기에_발급받은_토큰"
-timeout_seconds = 60.0
-EOF
-chmod 600 ~/.config/dt/config.toml
+# 대화형 초기 설정 및 토큰 검증
+dt init
+
+# 또는 비대화형 플래그 지정
+dt init --api-url http://localhost:8000 --token dt_live_여기에_발급받은_토큰
 ```
 - **설정 우선순위**: CLI 옵션(`--api-url`, `--token`) > 환경 변수(`DT_API_URL`, `DT_API_TOKEN`, `DT_TIMEOUT_SECONDS`) > `~/.config/dt/config.toml` > 기본값(`http://localhost:8000`, `60초`).
 
@@ -208,11 +213,15 @@ dt code backend/src/dt_backend/services/rag_retriever.py
 dt code backend/src/dt_backend/services/rag_retriever.py:59-115 --msg "RRF 병합 수식 검증" --now
 ```
 
-#### 대기열 조회 · 터미널 학습 · 이해도 현황
+#### 대기열 조회 · 스킵/복원 · 터미널 학습 · 이해도 · 관측성
 ```bash
 # 우선순위 순 대기열 조회 (기본: pending, 옵션: pending|in_progress|completed|skipped|all)
 dt list
 dt list --status all --limit 30
+
+# 대기열 항목 수동 스킵 및 대기열 복원 (UUID 또는 앞 4~8자리 접두사)
+dt skip 8a8529de
+dt skip 8a8529de --restore
 
 # 터미널 학습 시작 또는 직전 체크포인트에서 재개
 dt study                # 진행 중(in_progress) 또는 최우선 대기(pending) 항목 자동 선택
@@ -221,11 +230,17 @@ dt study 8a8529de       # dt list에 표시된 항목 UUID 또는 앞 4~8자리 
 # 도메인·상태별 이해도 현황(○/△/×/?) 및 재발·복습 알림 조회
 dt status
 dt status --domain db-sql --status fail
+
+# 최근 LLM 사용량·토큰·추정 비용 또는 특정 세션 단계별 메트릭 조회
+dt metrics --days 30
+dt metrics --session <SESSION_UUID>
 ```
 
 #### 터미널 학습 세션 내 입력 명령
-- **일반 텍스트 입력**: 답변 제출 (로컬에서 민감정보 1차 마스킹 후 서버 전송 및 루브릭 채점)
+- **일반 텍스트 입력**: 한 줄 답변 제출 (로컬에서 민감정보 1차 마스킹 후 서버 전송 및 루브릭 채점)
+- `/multi` (또는 `"""`로 시작): **여러 줄 답변 입력 모드** 진입 (`"""`, `/end`, 또는 빈 줄 2회로 제출)
 - `/reveal` (또는 `reveal`, `모름`): 채점 없이 다음 심화 해설 요청
+- `/abandon`: 진행 중인 학습 세션을 포기하고 해당 항목을 대기열(`pending`)로 복원
 - `/quit` (또는 `/exit`, `quit`, `exit`, `Ctrl+C`): 현재 진행 상태를 PostgreSQL LangGraph 체크포인트에 보존한 채 안전 종료. 나중에 `dt study <항목ID>` 또는 웹 `/study/<항목ID>`에서 정확히 직전 질문부터 이어서 진행할 수 있습니다.
 
 ---
@@ -319,15 +334,15 @@ curl -H "Authorization: Bearer $DT_API_TOKEN" \
 | **LLM 루브릭 채점** | **오답→정답 오탐률 (FPR)** | < 5.0% | **0.0% (0/8)** | 오개념 함정 8건 전수 차단 |
 | **Citation 검증** | **Citation 근거율** | ≥ 95.0% | **97.6% (41/42)** | 환각 ID 1건 검증기 차단, 출처 미검증 케이스 0건 |
 
-### 검증 명령어
+### 검증 명령어 (GitHub Actions CI 자동화: [`.github/workflows/ci.yml`](.github/workflows/ci.yml))
 ```bash
 # 정적 보안·품질 린트 (ruff S + B + ANN401 + ASYNC)
 uv run ruff check --select S,B,ANN401,ASYNC,UP,F,E,W,I packages backend cli tests
 
-# 단위 · 공유 · CLI · 평가 메트릭 테스트 (91건, DB/네트워크 불필요)
+# 단위 · 공유 · CLI · 평가 메트릭 테스트 (93건, DB/네트워크 불필요)
 uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
 
-# 통합 테스트 (11건, PostgreSQL + Redis + Ollama bge-m3)
+# 통합 테스트 (12건, PostgreSQL + Redis + Ollama bge-m3)
 uv run pytest -m integration -v
 
 # 라이브 정량 평가 25건 (docs/EVAL_REPORT.md 재생성)

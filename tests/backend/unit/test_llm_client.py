@@ -337,3 +337,72 @@ async def test_llm_client_accumulates_latency_and_emits_scrubbed_structlog(
     assert second_ev["retried_truncation"] is False
     assert second_ev["call_count"] == 1
     assert isinstance(second_ev["latency_ms"], int) and second_ev["latency_ms"] >= 0
+
+
+async def test_stream_complete_emits_token_deltas_and_falls_back_on_unsupported_stream() -> None:
+    sse_payload = (
+        'data: {"model":"gpt-5.5","choices":[{"delta":{"content":"첫 번째 "},'
+        '"finish_reason":null}]}\n\n'
+        'data: {"model":"gpt-5.5","choices":[{"delta":{"content":"토큰 해설입니다."},'
+        '"finish_reason":"stop"}],'
+        '"usage":{"prompt_tokens":120,"completion_tokens":35}}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["stream"] is True
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=sse_payload.encode("utf-8"),
+        )
+
+    deltas: list[str] = []
+
+    async def collect(piece: str) -> None:
+        deltas.append(piece)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream_handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        res = await client.stream_complete("sys", "usr", tier="strong", on_delta=collect)
+        assert deltas == ["첫 번째 ", "토큰 해설입니다."]
+        assert res.content == "첫 번째 토큰 해설입니다."
+        assert res.prompt_tokens == 120
+        assert res.completion_tokens == 35
+        assert res.latency_ms >= 0
+
+    # Fallback check when gateway rejects stream=True with HTTP 400
+    seen_stream_flags: list[bool] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        is_stream = bool(body.get("stream", False))
+        seen_stream_flags.append(is_stream)
+        if is_stream:
+            return httpx.Response(400, json={"error": "stream unsupported"})
+        return httpx.Response(200, json=_ok_json("폴백 완성 응답", model="gpt-5.5"))
+
+    fallback_deltas: list[str] = []
+
+    async def collect_fallback(piece: str) -> None:
+        fallback_deltas.append(piece)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fallback_handler)) as http:
+        client = OpenAICompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            backoff_seconds=(0.0,),
+            http_client=http,
+        )
+        res_fb = await client.stream_complete(
+            "sys", "usr", tier="strong", on_delta=collect_fallback
+        )
+        assert seen_stream_flags == [True, False]
+        assert res_fb.content == "폴백 완성 응답"
+        assert fallback_deltas == ["폴백 완성 응답"]

@@ -1,0 +1,103 @@
+name: CI Quality Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-and-cli:
+    name: Backend · Shared · CLI (Ruff, Zero-Any, Pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync workspace dependencies
+        run: uv sync --frozen
+
+      - name: Run expanded ruff security and bugbear lint
+        run: uv run ruff check --select S,B,ANN401,ASYNC,UP,F,E,W,I packages backend cli tests
+
+      - name: Enforce zero Any and bare dict in Python AST
+        run: |
+          uv run python -c "
+          import ast, pathlib, sys
+          bad = []
+          for root in ('packages', 'backend', 'cli', 'tests'):
+              for p in pathlib.Path(root).rglob('*.py'):
+                  tree = ast.parse(p.read_text())
+                  for node in ast.walk(tree):
+                      if isinstance(node, ast.Name) and node.id == 'Any':
+                          bad.append((str(p), node.lineno, 'Any'))
+                      if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                          anns = [a.annotation for a in node.args.args + node.args.kwonlyargs if a.annotation]
+                          if node.returns:
+                              anns.append(node.returns)
+                          for ann in anns:
+                              if isinstance(ann, ast.Name) and ann.id == 'dict':
+                                  bad.append((str(p), ann.lineno, 'bare dict'))
+          print('PYTHON_BAD_COUNT:', len(bad))
+          for item in bad[:20]:
+              print(item)
+          sys.exit(1 if bad else 0)
+          "
+
+      - name: Run unit, shared, CLI, and eval-metrics test suites
+        run: uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
+
+  frontend:
+    name: Frontend (TypeScript Strict, Zero-any, Next.js Build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Enforce zero TypeScript any and XSS sinks
+        run: |
+          python3 -c "
+          import pathlib, re, sys
+          bad = []
+          for p in pathlib.Path('frontend/src').rglob('*.ts*'):
+              for i, line in enumerate(p.read_text().splitlines(), 1):
+                  if re.search(r'\b:\s*any\b|\bas\s+any\b|<any>|dangerouslySetInnerHTML', line):
+                      bad.append((str(p), i, line.strip()))
+          print('TS_BAD_COUNT:', len(bad))
+          for item in bad[:20]:
+              print(item)
+          sys.exit(1 if bad else 0)
+          "
+
+      - name: TypeScript typecheck
+        run: npm --prefix frontend run typecheck
+
+      - name: Next.js standalone production build
+        env:
+          NEXT_PUBLIC_API_URL: same-origin
+        run: npm --prefix frontend run build
