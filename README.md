@@ -4,7 +4,21 @@
 
 ---
 
-## 핵심 아키텍처
+## 목차
+1. [핵심 아키텍처 및 주요 기능](#핵심-아키텍처-및-주요-기능)
+2. [빠른 시작 (설치 및 초기 설정)](#빠른-시작-설치-및-초기-설정)
+3. [웹 UI 사용법](#웹-ui-사용법)
+4. [로컬 `dt` CLI 사용법](#로컬-dt-cli-사용법)
+5. [2단계 심화 학습과 이해도 상태 전이](#2단계-심화-학습과-이해도-상태-전이)
+6. [GitHub Webhook 자동 수집 설정 (선택)](#github-webhook-자동-수집-설정-선택)
+7. [보안 및 민감정보 보호 동작](#보안-및-민감정보-보호-동작)
+8. [관측성 API 및 문제 해결](#관측성-api-및-문제-해결)
+9. [정량 평가 결과 및 품질 게이트](#정량-평가-결과-및-품질-게이트)
+10. [설계·운영 문서](#설계운영-문서)
+
+---
+
+## 핵심 아키텍처 및 주요 기능
 
 ```mermaid
 flowchart LR
@@ -20,18 +34,282 @@ flowchart LR
     API --> DB[("PostgreSQL 16 + pgvector")]
 ```
 
-### 주요 기능
-- **3종 수집 경로 & 이중 마스킹 (`dt-shared`)**: 로컬 `dt` CLI(`dt commit`, `dt code`, `--path`, `--max-lines`), GitHub Webhook(`X-Hub-Signature-256` 상수 시간 검증 + Celery 비동기 분석), 웹 직접 입력(샘플 diff · 공개 GitHub 커밋 URL · 코드 붙여넣기). `.env`/키/락파일 제외, 6종+ 시크릿 정규식 이중 마스킹, 티어·파일별 균등 줄 수 배분(기본 1,000줄, 서버 최대 2,000줄).
+- **3종 수집 경로 & 이중 마스킹 (`dt-shared`)**: 로컬 `dt` CLI(`dt commit`, `dt code`), GitHub Webhook(`X-Hub-Signature-256` 상수 시간 검증 + Celery 워커), 웹 직접 입력(샘플 diff · 공개 GitHub 커밋 URL · 코드 붙여넣기). `.env`/키/락파일 제외, 시크릿 정규식 이중 마스킹, 티어·파일별 균등 줄 수 배분(기본 1,000줄, 서버 최대 2,000줄).
 - **2단계 노이즈 필터링 & 개념별 스코프 컨텍스트**: Webhook 사소 커밋(5줄 미만/문서 전용) 및 최근 `pass` 개념 전용 커밋 자동 스킵. 다중 파일 커밋 학습 시 각 개념의 `code_evidence`에 매칭된 파일·AST 함수 맥락을 최우선 주입.
-- **LangGraph 적응형 2단계 심화 루프**: `unknown`/`fail`은 핵심 요약 후 질문, `partial`/`pass`는 진단 질문 선출제. 오답/`/reveal` 시 **1차 코드 맥락 상세 해설 → 2차 선행 기본기 원리 분해** 후 재검증(최대 2회 상한). `AsyncPostgresSaver` 체크포인터로 CLI↔웹 세션 중단/재개 영속화.
-- **근거 검증 하이브리드 RAG**: `PostgreSQL FTS(GIN) + BM25Okapi + pgvector(HNSW)` RRF($k=60$) 병합. LLM이 `retrieved_docs`에 없는 가짜 `chunk_id`를 인용하면 Pydantic 검증기(`verify_rubric_citations`)가 즉시 차단·재요청.
+- **LangGraph 적응형 2단계 심화 루프**: `unknown`/`fail`은 핵심 요약 후 질문, `partial`/`pass`는 진단 질문 선출제. 오답 또는 `/reveal` 시 **1차 코드 맥락 상세 해설 → 2차 선행 기본기 원리 분해** 후 재검증(최대 2회 상한). `AsyncPostgresSaver` 체크포인터로 CLI↔웹 세션 중단·재개 영속화.
+- **근거 검증 하이브리드 RAG**: `PostgreSQL FTS(GIN) + BM25Okapi + pgvector(HNSW)` RRF($k=60$) 병합. LLM이 `retrieved_docs`에 없는 `chunk_id`를 인용하면 Pydantic 검증기(`verify_rubric_citations`)가 즉시 차단·재요청.
 - **비로그인 격리 데모 & 관측성**: 24시간 격리 데모 계정 + Redis Lua 원자적 슬라이딩 윈도우 Rate Limit(`429` + `Retry-After`) + 사전 생성 미리보기 열람. 전 요청 `X-Request-ID` 바인딩, 민감정보 스크러빙 `structlog` JSON 로그, 세션/사용자별 토큰·지연·추정 비용 집계 API(`/api/v1/metrics/*`).
 
 ---
 
-## 정량 평가 결과 (실측, 25건 골든 데이터셋)
+## 빠른 시작 (설치 및 초기 설정)
 
-상세 케이스별 결과와 혼동 행렬은 [EVAL_REPORT.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/EVAL_REPORT.md)에서 확인할 수 있습니다.
+### 사전 요구사항
+- Docker & Docker Compose (PostgreSQL 16 + `pgvector`, Redis 7)
+- [Ollama](https://ollama.com/) (`bge-m3` 임베딩 모델 실행용)
+- Python `3.12`~`3.13` 및 [`uv`](https://docs.astral.sh/uv/)
+- Node.js `22`+ (프론트엔드 Next.js 15 실행용)
+- OpenAI 호환 LLM 게이트웨이 API 키(`AI_API_KEY`)
+
+### 1단계: 인프라 기동 및 환경 변수 설정
+```bash
+# 1. PostgreSQL 16 (pgvector, 포트 5433) + Redis 7 (포트 6380) 기동
+docker compose up -d --wait
+
+# 2. 로컬 임베딩 모델 다운로드 (Ollama 실행 중이어야 함)
+ollama pull bge-m3
+
+# 3. 환경 변수 파일 생성 후 AI_API_KEY 등 설정
+cp .env.example .env
+```
+
+`.env`에서 최소한 아래 항목을 본인 환경에 맞게 입력합니다.
+- `AI_API_BASE_URL`: OpenAI 호환 LLM 엔드포인트 URL
+- `AI_API_KEY`: LLM API 키
+- `AI_LIGHT_MODEL` / `AI_STRONG_MODEL`: 경량(개념 추출·질문) / 상위(루브릭 채점·심화 해설) 모델명
+
+### 2단계: DB 마이그레이션 · 시드 적재 · Personal API Token 발급
+```bash
+# Python 워크스페이스 의존성 설치
+uv sync
+
+# PostgreSQL 스키마 마이그레이션
+uv run --directory backend alembic upgrade head
+
+# 5개 도메인 개념(42개) + 공식 문서 청크 + 초기 이해도 시드 적재 및 API 토큰 발급
+uv run python -m dt_backend.seeds.loader --issue-token
+```
+실행이 완료되면 터미널에 아래와 같이 Personal API Token이 1회 출력됩니다.
+```text
+[OK] concepts=42, doc_chunks=23, mastery_seeded=...
+[TOKEN] DT_API_TOKEN=dt_live_...
+```
+> 발급된 `dt_live_...` 토큰은 로컬 `dt` CLI 인증과 웹 대시보드 소유자 로그인에 모두 사용합니다.
+
+### 3단계: 서버 및 프론트엔드 실행
+각 명령을 별도 터미널에서 실행합니다.
+```bash
+# 터미널 1 — FastAPI 백엔드 (http://127.0.0.1:8000)
+uv run uvicorn dt_backend.main:app --host 127.0.0.1 --port 8000 --reload
+
+# 터미널 2 — Next.js 15 웹 대시보드 (http://localhost:3000)
+npm --prefix frontend ci
+npm --prefix frontend run dev
+
+# 터미널 3 (선택) — GitHub Webhook 비동기 분석 & 만료 데모 자동 정리 워커
+uv run celery -A dt_backend.worker.celery_app worker -B --loglevel=info
+```
+
+정상 기동 확인:
+```bash
+curl http://127.0.0.1:8000/health
+# {"status":"ok","database":"ok","redis":"ok","pgvector":true,"embedding_model":"bge-m3"}
+```
+
+---
+
+## 웹 UI 사용법
+
+브라우저에서 `http://localhost:3000`에 접속합니다.
+
+### 1. 로그인 (3가지 진입 경로)
+- **비로그인 데모 즉시 체험**: 회원가입이나 토큰 없이 `비로그인 데모 시작하기`를 누르면 24시간 후 자동 삭제되는 격리 데모 계정이 생성됩니다. 사전 적재된 취약·재발 샘플 2건, 자동 스킵 집계 1건, 완료된 채점 미리보기 세션 1건을 바로 확인할 수 있습니다. (데모 계정은 시간당 10회 · 일 30회 LLM 호출 한도가 적용되며, 한도 도달 시에도 완료 샘플 미리보기는 계속 열람할 수 있습니다.)
+- **소유자 로그인 — API 토큰**: 2단계에서 발급받은 `dt_live_...` 토큰을 입력해 `HttpOnly` 웹 세션 쿠키(서버 측 7일 만료)를 발급받습니다. 웹에서 로그아웃해도 CLI용 `dt_live_...` 토큰은 폐기되지 않습니다.
+- **소유자 로그인 — 이메일·비밀번호**: Argon2id 해시가 등록된 소유자 계정으로 로그인합니다.
+
+### 2. 대시보드 3블록 구성
+1. **우선 학습 대기열 (`대기` / `완료` / `자동 스킵` 탭)**
+   - 우선순위 점수순으로 항목이 정렬됩니다.
+     - `P100`: CLI 메모(`--msg`) 포함 항목
+     - `P85`: 수동 수집 항목(메모 없는 `dt commit`/`dt code`/웹 직접 입력)
+     - `P80`: 과거 `pass` 개념에서 위험 패턴 재발 감지
+     - `P60`: 미학습(`unknown`) 또는 오답(`fail`) 개념
+     - `P40`: 부분 이해(`partial`) 개념
+     - `P20`: 복습 주기 도래(`pass` + `next_review_at <= 현재 시각`)
+   - 각 항목의 `학습 시작` / `학습 재개` / `결과 보기` 버튼으로 학습 세션 화면으로 이동합니다.
+2. **영역 · 개념별 이해도 현황 (`○ / △ / × / ?`)**
+   - 5개 도메인(`python-async`, `db-sql`, `http-security`, `cache-queue`, `llm-rag`) 및 상태 필터로 개념을 조회합니다.
+   - 개념 카드를 클릭하면 우측 **개념 상세 · 과거 이력 드로어**가 열려 선행 개념, 연속 통과 횟수, 다음 복습일, 연관 커밋, 과거 채점 피드백과 공식 문서 출처를 확인할 수 있습니다.
+3. **복습 필요 · 재발 경고**
+   - 위험 패턴 재감지(`재발 감지`) 항목과 복습 주기가 도래한(`복습 도래`) 항목을 우선 노출합니다.
+
+### 3. 웹에서 코드·커밋 직접 추가
+대시보드 우측 상단 **`+ 코드·커밋 직접 추가`** 버튼에서 3가지 방식으로 등록할 수 있습니다.
+- **샘플 diff 선택**: 내장된 3종 실전 샘플(FastAPI CORS/CSRF, `async def` 동기 블로킹, PostgreSQL 복합 인덱스 순서) 중 선택
+- **공개 GitHub 커밋 URL**: `https://github.com/<owner>/<repo>/commit/<sha>` 형식의 공개 커밋 URL 입력(서버가 `api.github.com`에서 무인증으로 diff를 조회해 마스킹 후 분석)
+- **코드·Diff 붙여넣기**: 파일명(언어 추론용)과 코드 또는 unified diff 직접 입력
+
+### 4. 학습 세션 화면 (`/study/[itemId]`)
+- **좌측 패널**: 마스킹된 Diff 및 AST 함수 맥락 뷰어(줄 수 절단 시 부분 절단 파일 및 상한 정보 표시)
+- **우측 패널**: SSE 실시간 스트리밍 적응형 학습 대화
+  - 답변 입력 후 **`답변 제출`** 버튼 또는 `Cmd/Ctrl + Enter`로 채점 요청
+  - 바로 해설이 필요하면 **`모름 / 해설 먼저 보기 (/reveal)`** 클릭
+  - 일시적 오류가 발생해도 작성 중이던 답변 텍스트는 지워지지 않고 유지됩니다.
+  - 채점 피드백 카드에서 `정확히 설명한 요소`, `누락된 요소`, `오개념`, 검증된 `공식 문서 근거 (Citation)` 링크를 확인할 수 있습니다.
+
+---
+
+## 로컬 `dt` CLI 사용법
+
+### 1. CLI 설치 및 인증 설정
+```bash
+# 프로젝트 루트에서 전역 editable 설치
+uv tool install --force --editable ./cli
+
+# 설치 확인
+dt version
+```
+
+토큰과 API 서버 주소를 설정 파일(`~/.config/dt/config.toml`)에 저장하거나 환경 변수로 지정합니다.
+```bash
+mkdir -p ~/.config/dt
+cat <<'EOF' > ~/.config/dt/config.toml
+api_url = "http://localhost:8000"
+api_token = "dt_live_여기에_발급받은_토큰"
+timeout_seconds = 60.0
+EOF
+chmod 600 ~/.config/dt/config.toml
+```
+- **설정 우선순위**: CLI 옵션(`--api-url`, `--token`) > 환경 변수(`DT_API_URL`, `DT_API_TOKEN`, `DT_TIMEOUT_SECONDS`) > `~/.config/dt/config.toml` > 기본값(`http://localhost:8000`, `60초`).
+
+### 2. 명령어 레퍼런스
+
+#### 커밋 · 스테이징 diff 수집 (`dt commit` / 별칭 `dt-commit`)
+```bash
+# 최신 커밋(HEAD) 수집 + 학습 초점 메모(우선순위 100)
+dt commit --msg "이 트랜잭션 락 경합 조건이 안전한지 확인"
+
+# 특정 커밋 SHA 수집
+dt commit 6aac832
+
+# 커밋 전 스테이징 영역(git diff --cached) 수집
+dt commit --staged --msg "PR 올리기 전 비동기 흐름 점검"
+
+# 대용량 커밋에서 줄 수 상한 조정 (50~2000줄, 기본 1000줄)
+dt commit 6aac832 --max-lines 2000
+
+# 특정 파일/디렉터리만 분리 수집 (--path / -p 복수 지정 가능, 최대 20개)
+dt commit 6aac832 -p backend/src/dt_backend/services/rate_limiter.py -p backend/src/dt_backend/core/auth.py
+
+# 등록 직후 터미널에서 바로 학습 세션 시작
+dt commit HEAD --now
+```
+> **대용량 커밋이 절단될 때**: 기본 1,000줄 상한 초과 시 핵심 소스(Tier 1) 우선 및 파일별 균등 배분(water-filling)으로 절단되며, 절단된 파일 목록과 안내 힌트가 출력됩니다. `--max-lines 2000`으로 상한을 늘리거나 `--path`로 관심 파일을 지정하면 경로별 독립 항목으로 중복 충돌 없이 수집됩니다.
+
+#### 파일 · 줄 범위 · 워킹 트리 diff 수집 (`dt code` / 별칭 `dt-code`)
+```bash
+# 현재 Git 워킹 트리 변경분(git diff HEAD) 수집
+dt code --msg "리팩터링 중인 쿼리 확인"
+
+# 특정 파일 전체 수집 (Git 저장소 외부 경로에서도 동작, 최대 5MB)
+dt code backend/src/dt_backend/services/rag_retriever.py
+
+# 특정 파일의 지정 줄 범위만 수집 후 즉시 학습 시작
+dt code backend/src/dt_backend/services/rag_retriever.py:59-115 --msg "RRF 병합 수식 검증" --now
+```
+
+#### 대기열 조회 · 터미널 학습 · 이해도 현황
+```bash
+# 우선순위 순 대기열 조회 (기본: pending, 옵션: pending|in_progress|completed|skipped|all)
+dt list
+dt list --status all --limit 30
+
+# 터미널 학습 시작 또는 직전 체크포인트에서 재개
+dt study                # 진행 중(in_progress) 또는 최우선 대기(pending) 항목 자동 선택
+dt study 8a8529de       # dt list에 표시된 항목 UUID 또는 앞 4~8자리 접두사 지정
+
+# 도메인·상태별 이해도 현황(○/△/×/?) 및 재발·복습 알림 조회
+dt status
+dt status --domain db-sql --status fail
+```
+
+#### 터미널 학습 세션 내 입력 명령
+- **일반 텍스트 입력**: 답변 제출 (로컬에서 민감정보 1차 마스킹 후 서버 전송 및 루브릭 채점)
+- `/reveal` (또는 `reveal`, `모름`): 채점 없이 다음 심화 해설 요청
+- `/quit` (또는 `/exit`, `quit`, `exit`, `Ctrl+C`): 현재 진행 상태를 PostgreSQL LangGraph 체크포인트에 보존한 채 안전 종료. 나중에 `dt study <항목ID>` 또는 웹 `/study/<항목ID>`에서 정확히 직전 질문부터 이어서 진행할 수 있습니다.
+
+---
+
+## 2단계 심화 학습과 이해도 상태 전이
+
+### 적응형 진입 및 심화 루프
+1. **진입 분기**:
+   - 미학습(`unknown`) · 오답(`fail`) 개념: **핵심 원리 요약(`brief_explain`) → 확인 질문(`question`)**
+   - 부분 이해(`partial`) · 통과(`pass`) 개념: **요약 생략 → 진단 질문(`question`) 바로 출제**
+2. **2단계 심화 드릴다운 (오답 또는 `/reveal` 시)**:
+   - **1차 심화 (`deep_explain_code`)**: 현재 커밋/코드 줄의 실제 실행 순서·버그·트레이드오프 해설 후 보완 질문 출제
+   - **2차 심화 (`deep_explain_fundamental`)**: 선행 기본기 개념(예: OS 프로세스 메모리 격리, B-tree 정렬 구조, HTTP Preflight 등)부터 단계별 분해 해설 후 기초 확인 질문 출제
+   - **종료 상한**: 2차 심화 후에도 미통과 시 무한 루프를 방지하고 개념을 종료하며 취약 메모를 기록합니다.
+
+### 이해도 상태별 간격 반복 복습 주기
+| 최종 판정 | DB 상태 | `pass_streak` | 다음 복습 주기 | 비고 |
+|---|---|---:|---:|---|
+| `pass` (1회차) | `pass` | `1` | **+14일** | `regression_flagged` 해제 |
+| `pass` (2회 연속) | `pass` | `2` | **+30일** | — |
+| `pass` (3회 이상 연속) | `pass` | `3+` | **+60일** | — |
+| `partial` | `partial` | `0` | **+3일** | 누락 포인트 메모 저장 |
+| `fail` | `fail` | `0` | **+1일** | 오개념·누락 포인트 메모 저장 |
+| `pass` 상태에서 위험 패턴 재발 | `partial` 강등 | `0` | **즉시(0일)** | `regression_flagged=true`, 대기열 `P80` 상향 |
+
+---
+
+## GitHub Webhook 자동 수집 설정 (선택)
+
+1. `.env`에 Webhook 설정을 추가하고 백엔드 및 Celery 워커를 실행합니다.
+   ```env
+   GITHUB_WEBHOOK_SECRET=<openssl rand -hex 32 로 생성한 시크릿>
+   GITHUB_API_TOKEN=<비공개 저장소 diff 조회가 필요할 때만 입력, 선택>
+   GITHUB_WEBHOOK_OWNER_EMAIL=owner@deep-teaching.local
+   ```
+2. GitHub 저장소의 **Settings → Webhooks → Add webhook**에서 아래와 같이 등록합니다.
+   - **Payload URL**: `https://<배포_도메인>/webhooks/github`
+   - **Content type**: `application/json`
+   - **Secret**: `.env`의 `GITHUB_WEBHOOK_SECRET`과 동일 값
+   - **Events**: `Just the push event`
+3. **2단계 노이즈 자동 필터링**:
+   - **1단계 (LLM 호출 0회)**: 실질 변경 5줄 미만(`too_few_changed_lines`), 문서·설정 전용(`docs_or_config_only`), 제외 파일 전용(`empty_or_excluded_only`) 커밋은 자동 스킵됩니다.
+   - **2단계**: 추출된 모든 개념이 최근 `pass` 상태이고 위험 패턴 재발이 없으면(`all_concepts_mastered`) 자동 스킵됩니다.
+
+---
+
+## 보안 및 민감정보 보호 동작
+
+- **제외 파일 자동 차단**: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.crt`, `id_rsa*`, `uv.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`, `node_modules/`, `dist/`, `build/`, `.next/`, `.venv/` 경로 및 상위 경로 탐색(`..`)·절대 경로는 전송 및 저장에서 제외됩니다.
+- **시크릿 정규식 이중 마스킹**: DB/Redis 접속 URL 비밀번호(`postgresql://user:pw@`, `redis://:pw@`), `sk-*` API 키, `dt_live_*` 토큰, GitHub 토큰(`ghp_*`/`github_pat_*`), AWS Access Key, `Bearer` 토큰, 비밀 변수 할당, 이메일, 휴대전화 번호를 CLI 로컬과 백엔드 서버 양쪽에서 치환합니다.
+- **인증·세션 보호**: 쿠키 기반 변경 요청(POST/PUT/PATCH/DELETE)에 Fail-Closed `Origin`/`Referer` CSRF 검증, 로그인/토큰 로그인 IP 기준 Brute-Force Rate Limit(`429` + `Retry-After`) 및 상수 시간 Argon2id 검증, 웹 세션 토큰 7일 서버 측 만료(`api_tokens.expires_at`), LLM 입력 랜덤 Nonce `<untrusted_data_...>` 프롬프트 인젝션 격리를 적용합니다.
+
+---
+
+## 관측성 API 및 문제 해결
+
+### 관측성 엔드포인트
+```bash
+# 서버·PostgreSQL(pgvector)·Redis 상태 확인
+curl -i http://127.0.0.1:8000/health
+
+# 특정 학습 세션의 단계별·모델별 토큰/지연/추정 비용 집계
+curl -H "Authorization: Bearer $DT_API_TOKEN" \
+  http://127.0.0.1:8000/api/v1/metrics/sessions/<SESSION_UUID>
+
+# 최근 30일간 본인 계정의 총 LLM 사용량·비용 집계 (days=1..365)
+curl -H "Authorization: Bearer $DT_API_TOKEN" \
+  "http://127.0.0.1:8000/api/v1/metrics/usage?days=30"
+```
+
+### 자주 발생하는 오류 및 해결 방법
+| 증상 / 오류 | 원인 및 해결 방법 |
+|---|---|
+| `로컬 Ollama 서버에 연결할 수 없습니다` | `ollama serve` 실행 상태 및 `.env`의 `EMBEDDING_BASE_URL` 확인 |
+| `Ollama에서 'bge-m3' 임베딩 모델을 찾을 수 없습니다 (404)` | `ollama pull bge-m3` 실행 |
+| `인증에 실패했습니다 (401)` | `DT_API_TOKEN` 또는 `~/.config/dt/config.toml`의 `api_token` 확인. 필요 시 `uv run python -m dt_backend.seeds.loader --issue-token`으로 재발급 |
+| `HTTP 429 Too Many Requests` | 데모 계정 LLM 한도(시간당 10회·일 30회) 또는 로그인 시도 한도(15분 15회) 초과. `Retry-After` 초 경과 후 재시도하거나 소유자 계정으로 로그인 |
+| `허용되지 않은 출처(Origin/Referer) ... (403)` | 프론트엔드 접속 주소가 백엔드 `.env`의 `CORS_ALLOWED_ORIGINS`(기본 `http://localhost:3000,http://127.0.0.1:3000`)에 포함되어 있는지 확인 |
+
+---
+
+## 정량 평가 결과 및 품질 게이트
+
+상세 케이스별 결과와 혼동 행렬은 [docs/EVAL_REPORT.md](docs/EVAL_REPORT.md)에서 확인할 수 있습니다.
 
 | 평가 영역 | 지표 | 목표치 | 실측치 | 비고 |
 |---|---|---:|---:|---|
@@ -41,69 +319,15 @@ flowchart LR
 | **LLM 루브릭 채점** | **오답→정답 오탐률 (FPR)** | < 5.0% | **0.0% (0/8)** | 오개념 함정 8건 전수 차단 |
 | **Citation 검증** | **Citation 근거율** | ≥ 95.0% | **97.6% (41/42)** | 환각 ID 1건 검증기 차단, 출처 미검증 케이스 0건 |
 
----
-
-## 로컬 실행 방법
-
-### 1. 인프라 및 의존성 준비
+### 검증 명령어
 ```bash
-# PostgreSQL 16 (pgvector, 5433) + Redis 7 (6380) 기동
-docker compose up -d --wait
+# 정적 보안·품질 린트 (ruff S + B + ANN401 + ASYNC)
+uv run ruff check --select S,B,ANN401,ASYNC,UP,F,E,W,I packages backend cli tests
 
-# 로컬 임베딩 모델 준비 (Ollama)
-ollama pull bge-m3
-
-# Python 워크스페이스 동기화 및 마이그레이션
-cp .env.example .env  # AI_API_KEY 등 설정
-uv sync
-cd backend && uv run alembic upgrade head && cd ..
-
-# 공식 문서/개념 시드 적재 + 오너 Personal API Token 1회 발급
-uv run python -m dt_backend.seeds.loader --issue-token
-```
-
-### 2. 백엔드 · 프론트엔드 · 워커 실행
-```bash
-# FastAPI 백엔드 (http://127.0.0.1:8000)
-uv run uvicorn dt_backend.main:app --host 127.0.0.1 --port 8000 --reload
-
-# Next.js 15 웹 대시보드 (http://localhost:3000)
-npm --prefix frontend ci
-npm --prefix frontend run dev
-
-# (선택) GitHub Webhook / 24h 만료 데모 정리용 Celery 워커 + Beat
-uv run celery -A dt_backend.worker.celery_app worker -B --loglevel=info
-```
-
-### 3. 로컬 `dt` CLI 사용
-```bash
-# 전역 editable 설치
-uv tool install --force --editable ./cli
-
-# 커밋 / 경로 지정 / 줄 상한 조정 수집
-dt commit HEAD --msg "이 동시성 락 조건 검증"
-dt commit 6aac832 --path backend/src/dt_backend/services/rate_limiter.py
-dt commit 6aac832 --max-lines 1500
-dt code path/to/file.py:10-90 --now
-
-# 대기열 조회 · 터미널 학습 · 이해도 현황
-dt list
-dt study
-dt status
-```
-
----
-
-## 품질 게이트 및 문서
-
-```bash
-# 정적 린트 (ruff S 보안 규칙 + ANN401 Any 금지)
-uv run ruff check packages backend cli tests
-
-# 단위 · CLI · 평가 데이터셋 정합성 테스트 (DB/네트워크 불필요)
+# 단위 · 공유 · CLI · 평가 메트릭 테스트 (91건, DB/네트워크 불필요)
 uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
 
-# 통합 테스트 (PostgreSQL + Redis + Ollama bge-m3)
+# 통합 테스트 (11건, PostgreSQL + Redis + Ollama bge-m3)
 uv run pytest -m integration -v
 
 # 라이브 정량 평가 25건 (docs/EVAL_REPORT.md 재생성)
@@ -113,8 +337,11 @@ uv run pytest tests/eval/test_live_rubric_eval.py -m live_llm -v -s
 npm --prefix frontend run typecheck && npm --prefix frontend run build
 ```
 
-- [PRD.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/PRD.md) — 요구사항, 2단계 노이즈 필터링, 상태 전이 및 엣지케이스 명세
-- [ARCHITECTURE.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/ARCHITECTURE.md) — DB 스키마, 하이브리드 RAG, LangGraph 상태 그래프 설계
-- [VERIFICATION.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/VERIFICATION.md) — 4계층 검증 체계, Anti-Easy-Pass 규칙, Phase 1~3 통과 게이트
-- [EVAL_REPORT.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/EVAL_REPORT.md) — 25건 골든 데이터셋 실측 정량 평가 리포트
-- [DEPLOYMENT.md](file:///Users/yimiro/Desktop/1-project/03-deep_teaching/docs/DEPLOYMENT.md) — 단일 출처 HTTPS(Caddy) 클라우드 배포 및 포트폴리오 연동 가이드
+---
+
+## 설계·운영 문서
+- [docs/PRD.md](docs/PRD.md) — 요구사항, 2단계 노이즈 필터링, 상태 전이 및 엣지케이스 명세
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — DB 스키마, 하이브리드 RAG, LangGraph 상태 그래프 설계
+- [docs/VERIFICATION.md](docs/VERIFICATION.md) — 4계층 검증 체계, Anti-Easy-Pass 규칙, Phase 1~3 통과 게이트
+- [docs/EVAL_REPORT.md](docs/EVAL_REPORT.md) — 25건 골든 데이터셋 실측 정량 평가 리포트
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 단일 출처 HTTPS(Caddy) 클라우드 배포 및 포트폴리오 연동 가이드
