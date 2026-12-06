@@ -27,17 +27,24 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
     if (!open) {
       return;
     }
+    let cancelled = false;
     listCuratedSamples()
       .then((list) => {
+        if (cancelled) {
+          return;
+        }
         setSamples(list);
-        if (list.length > 0 && !selectedSampleId) {
-          setSelectedSampleId(list[0]?.sample_id ?? "");
+        if (list.length > 0) {
+          setSelectedSampleId((prev) => prev || list[0]?.sample_id || "");
         }
       })
       .catch(() => {
         // Ignore non-fatal sample list fetch error
       });
-  }, [open, selectedSampleId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   if (!open) {
     return null;

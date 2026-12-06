@@ -137,6 +137,7 @@ export default function StudySessionPage() {
     setRateLimitedInfo(null);
     setStreamingStage(action === "answer" ? "답변 전송 중..." : "심화 해설 요청 중...");
 
+    let hadError = false;
     try {
       for await (const ev of streamStudyAction(session.session_id, action, text)) {
         if (ev.event === "stage") {
@@ -155,10 +156,11 @@ export default function StudySessionPage() {
         } else if (ev.event === "session") {
           setSession(ev.data);
         } else if (ev.event === "error") {
+          hadError = true;
           setErrorMsg(ev.data.detail);
         }
       }
-      if (action === "answer") {
+      if (action === "answer" && !hadError) {
         setAnswer("");
       }
     } catch (err) {

@@ -1,7 +1,7 @@
 """Web authentication & isolated demo entry endpoints (`/api/v1/auth/*`)."""
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -29,6 +29,7 @@ from dt_backend.services.rate_limiter import DemoRateLimiter, extract_client_ip
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 _bearer_scheme = HTTPBearer(auto_error=False)
+_WEB_SESSION_TTL_SECONDS = 7 * 24 * 3600
 
 
 class OwnerLoginRequest(BaseModel):
@@ -143,6 +144,7 @@ async def owner_password_login(
             detail="이메일 또는 비밀번호가 올바르지 않습니다.",
         )
 
+    now = datetime.now(UTC)
     raw_token, token_prefix, token_hash = generate_api_token()
     db.add(
         ApiToken(
@@ -150,6 +152,7 @@ async def owner_password_login(
             name="owner-web-session",
             token_prefix=token_prefix,
             token_hash=token_hash,
+            expires_at=now + timedelta(seconds=_WEB_SESSION_TTL_SECONDS),
         )
     )
     await db.commit()
@@ -158,7 +161,7 @@ async def owner_password_login(
         response,
         raw_token=raw_token,
         settings=settings,
-        max_age_seconds=7 * 24 * 3600,
+        max_age_seconds=_WEB_SESSION_TTL_SECONDS,
     )
     return AuthSessionResponse(
         user_id=user.id,
@@ -200,6 +203,7 @@ async def owner_token_login(
     if (
         api_token is None
         or api_token.user.is_demo
+        or (api_token.expires_at is not None and api_token.expires_at <= now)
         or (api_token.user.expires_at is not None and api_token.user.expires_at <= now)
     ):
         raise HTTPException(
@@ -215,6 +219,7 @@ async def owner_token_login(
             name="owner-web-from-token",
             token_prefix=web_prefix,
             token_hash=web_hash,
+            expires_at=now + timedelta(seconds=_WEB_SESSION_TTL_SECONDS),
         )
     )
     api_token.last_used_at = now
@@ -224,7 +229,7 @@ async def owner_token_login(
         response,
         raw_token=web_raw_token,
         settings=settings,
-        max_age_seconds=7 * 24 * 3600,
+        max_age_seconds=_WEB_SESSION_TTL_SECONDS,
     )
     return AuthSessionResponse(
         user_id=api_token.user.id,

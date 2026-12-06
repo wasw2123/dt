@@ -29,6 +29,7 @@ from dt_shared.sanitizer import (
 )
 from dt_shared.schemas import (
     DEFAULT_MAX_DIFF_LINES,
+    MAX_DIFF_CHARS,
     SERVER_MAX_DIFF_LINES,
     CodeIngestRequest,
     CommitIngestRequest,
@@ -136,6 +137,42 @@ class IngestService:
             file_contexts=req.file_contexts,
         )
 
+    async def ingest_external_commit(
+        self,
+        db: AsyncSession,
+        llm: LLMClient,
+        embedder: EmbeddingClient,
+        user: User,
+        *,
+        repo_name: str,
+        commit_sha: str,
+        commit_message: str | None,
+        user_note: str | None,
+        raw_diff_text: str,
+        source_type: Literal["webhook", "web_input"],
+    ) -> IngestResponse:
+        """Ingest a server-fetched commit diff (up to 512 KiB) without pre-strip report loss.
+
+        Sanitizes excluded files (lockfiles/.env) and bounds lines/chars in a single pass so
+        excluded-only commits cleanly skip (webhook) or raise IngestValidationError (web_input)
+        instead of crashing with CommitIngestRequest pydantic.ValidationError.
+        """
+        return await self._ingest(
+            db=db,
+            llm=llm,
+            embedder=embedder,
+            user=user,
+            source_type=source_type,
+            raw_text=raw_diff_text,
+            is_raw_code_only=False,
+            target_file_path=None,
+            repo_name=repo_name,
+            commit_sha=commit_sha,
+            commit_message=commit_message[:2000] if commit_message else None,
+            user_note=user_note[:1000] if user_note else None,
+            file_contexts=[],
+        )
+
     async def ingest_code(
         self,
         db: AsyncSession,
@@ -206,6 +243,10 @@ class IngestService:
             )
         else:
             sanitized_text, masking_report = sanitize_diff(raw_text, policy=server_policy)
+
+        if len(sanitized_text) > MAX_DIFF_CHARS:
+            sanitized_text = sanitized_text[:MAX_DIFF_CHARS]
+            masking_report = masking_report.model_copy(update={"truncated_lines": True})
 
         # Preserve factual per-file truncation markers already embedded during CLI 1st-layer pass
         marker_truncated_files = detect_truncated_files_in_diff(sanitized_text)

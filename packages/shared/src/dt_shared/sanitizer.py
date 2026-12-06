@@ -75,11 +75,11 @@ TIER2_CONFIG_SUFFIXES = frozenset(
 _DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 
 _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # 1. Database / broker connection URL credentials
+    # 1. Database / broker connection URL credentials (supports empty username e.g. redis://:pass@)
     (
         re.compile(
             r"\b((?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp|amqps)"
-            r"(?:\+[A-Za-z0-9_]+)?)://([^:\s/'\"@]+):(?!\[REDACTED\])([^@\s'\"]+)@"
+            r"(?:\+[A-Za-z0-9_]+)?)://([^:\s/'\"@]*):(?!\[REDACTED\])([^@\s'\"]+)@"
         ),
         r"\1://\2:[REDACTED]@",
     ),
@@ -87,6 +87,11 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
         "[REDACTED_API_KEY]",
+    ),
+    # 3. 03-deep_teaching Personal API Tokens (`dt_live_*`)
+    (
+        re.compile(r"\bdt_live_[A-Za-z0-9_-]{16,}\b"),
+        "[REDACTED_DT_TOKEN]",
     ),
     # 3. GitHub personal / app / fine-grained tokens
     (

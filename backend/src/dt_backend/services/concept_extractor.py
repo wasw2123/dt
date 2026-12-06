@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fenced_user_prompt
@@ -314,7 +315,7 @@ class ConceptExtractorService:
 
             if matched_concept is None:
                 unique_slug = await self._allocate_unique_slug(db, canonical_slug)
-                matched_concept = Concept(
+                new_concept = Concept(
                     slug=unique_slug,
                     domain=normalize_domain(cand.domain),
                     name=cand.name.strip(),
@@ -323,9 +324,19 @@ class ConceptExtractorService:
                     is_seed=False,
                     embedding=cand_vec,
                 )
-                db.add(matched_concept)
-                await db.flush()
-                created_new = True
+                try:
+                    async with db.begin_nested():
+                        db.add(new_concept)
+                        await db.flush()
+                    matched_concept = new_concept
+                    created_new = True
+                except IntegrityError:
+                    # Concurrent request inserted the same slug; reuse the persisted canonical row
+                    matched_concept = await db.scalar(
+                        select(Concept).where(Concept.slug == unique_slug)
+                    )
+                    if matched_concept is None:
+                        raise
 
             existing = merged_by_id.get(matched_concept.id)
             if existing is None:
