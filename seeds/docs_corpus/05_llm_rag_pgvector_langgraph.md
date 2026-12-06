@@ -27,3 +27,18 @@ Source: https://langchain-ai.github.io/langgraph/concepts/low_level/
 
 **LangGraph**는 에이전트 실행 흐름을 명시적인 상태 스키마(`StudyState`), 처리 함수 노드(Node), 채점 결과나 재시도 횟수에 따라 다음 노드를 결정하는 조건부 엣지(Conditional Edge)로 모델링한다. 자유 대화 루프와 달리 `drilldown_level >= 2` 같은 종료 가드를 그래프 엣지에 명시해 무한 루프와 토큰 폭증을 결정적으로 차단한다.
 사용자의 답변 입력을 기다려야 하는 지점에서는 `interrupt()`로 그래프 실행을 일시 중단하고 `langgraph-checkpoint-postgres`(`AsyncPostgresSaver`)를 통해 현재 `thread_id`의 전체 상태를 PostgreSQL에 직렬화해 저장한다. 이후 사용자가 CLI나 웹 어느 클라이언트에서든 답변을 제출하면 저장된 체크포인트에서 직전 상태를 복원해 다음 노드(`grade_answer` 등)부터 정확히 이어서 실행한다.
+
+## LLM SSE 토큰 스트리밍(stream=true) 청크 파싱과 폴백·절단 감지
+Source: https://platform.openai.com/docs/api-reference/streaming
+
+OpenAI 호환 Chat Completions API에 `stream=true`와 `stream_options={"include_usage": true}`를 전달하면 모델은 최종 응답을 기다리지 않고 생성된 토큰 조각(`choices[0].delta.content`)을 SSE `data: {...}` 프레임으로 순차 전송하며, 마지막 청크에 `finish_reason`과 총 토큰 사용량(`usage`)을 담아 `[DONE]`으로 종료한다. 프록시나 특정 모델이 스트리밍 파라미터를 거부(`400`/`422`)하거나 중간 연결이 끊길 수 있으므로 비스트리밍 `complete()` 폴백 경로를 유지해야 하며, 스트리밍 완료 후에도 반드시 `finish_reason == "length"` 여부를 확인해 출력 절단 시 상향 토큰 한도로 재요청해야 한다.
+
+## 문서 청킹 전략(섹션 경계 보존·중첩 오프셋·코드 균등 배분)과 검색 품질
+Source: https://www.postgresql.org/docs/16/textsearch-controls.html
+
+임베딩 및 키워드 색인 전 문서를 고정 글자 수로 무작정 자르면 제목·정의·예외 조건이 서로 다른 청크로 분리되어 검색 재현율과 문맥 정확도가 크게 떨어진다. 마크다운 헤딩(`##`) 단위로 의미 섹션을 우선 분리하고, 장문 섹션만 단락 경계 기준으로 분할하면서 인접 청크 간에 일정 문자 중첩(`overlap_chars`)을 두면 경계 문맥 손실을 줄일 수 있다. 다중 파일 코드 diff를 LLM 컨텍스트에 넣을 때도 앞쪽 파일 하나가 전체 예산을 독점하지 않도록 파일 티어 우선순위와 균등 배분(Water-Filling) 및 개념별 스코프 필터링을 적용해야 한다.
+
+## RAG 및 루브릭 채점 정량 평가 지표(Recall@K · MRR · 혼동 행렬 · FPR)
+Source: https://en.wikipedia.org/wiki/Mean_reciprocal_rank
+
+검색 품질 평가에서 **Recall@K**는 전체 평가 질의 중 정답 문서가 상위 `K`개 안에 포함된 비율이고, **MRR(Mean Reciprocal Rank)**은 각 질의에서 정답이 처음 등장한 순위 `r`의 역수 `1/r`을 평균한 지표로 상위 1~2위 정확도를 민감하게 반영한다. LLM 채점 품질은 기대 등급(`pass`/`partial`/`fail`)과 예측 등급의 **혼동 행렬(Confusion Matrix)**로 분해해 점검해야 하며, 특히 오개념이 포함된 `fail` 답안을 `pass`로 잘못 통과시키는 **오탐률(FPR, False Positive Rate)**을 별도 상한(예: 5% 미만)으로 통제해야 전체 일치율 수치에 가려진 치명적 오채점을 막을 수 있다.

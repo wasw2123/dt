@@ -4,6 +4,7 @@ import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 from pydantic import BaseModel
 from rank_bm25 import BM25Okapi
@@ -111,8 +112,85 @@ def fuse_rankings_rrf(
     return fused[:top_n]
 
 
+_BM25Fingerprint = tuple[int, datetime | None, int, int]
+
+
+@dataclass(frozen=True)
+class _BM25CacheEntry:
+    fingerprint: _BM25Fingerprint
+    chunk_ids: list[uuid.UUID]
+    bm25: BM25Okapi | None
+
+
 class HybridRagRetriever:
     """Hybrid official-documentation retriever (`pgvector` cosine + PostgreSQL FTS/BM25 RRF)."""
+
+    def __init__(self) -> None:
+        self._bm25_cache: dict[str | None, _BM25CacheEntry] = {}
+        self.bm25_cache_hits: int = 0
+        self.bm25_cache_misses: int = 0
+
+    def clear_cache(self) -> None:
+        """Clear all in-memory BM25 corpus index caches."""
+        self._bm25_cache.clear()
+
+    async def _compute_corpus_fingerprint(
+        self,
+        db: AsyncSession,
+        *,
+        domain: str | None,
+    ) -> _BM25Fingerprint:
+        """Compute a lightweight DB-side corpus fingerprint without transferring chunk texts."""
+        content_sig = func.hashtext(
+            func.concat(DocChunk.id, ":", DocChunk.section_title, ":", DocChunk.content)
+        )
+        stmt = select(
+            func.count(DocChunk.id),
+            func.max(DocChunk.created_at),
+            func.coalesce(func.sum(func.length(DocChunk.content)), 0),
+            func.coalesce(func.bit_xor(content_sig), 0),
+        )
+        if domain:
+            stmt = stmt.where(DocChunk.domain == domain)
+        row = (await db.execute(stmt)).one()
+        return (int(row[0]), row[1], int(row[2]), int(row[3]))
+
+    async def _get_or_build_bm25(
+        self,
+        db: AsyncSession,
+        *,
+        domain: str | None,
+    ) -> tuple[list[uuid.UUID], BM25Okapi | None]:
+        fingerprint = await self._compute_corpus_fingerprint(db, domain=domain)
+        cached = self._bm25_cache.get(domain)
+        if cached is not None and cached.fingerprint == fingerprint:
+            self.bm25_cache_hits += 1
+            return cached.chunk_ids, cached.bm25
+
+        self.bm25_cache_misses += 1
+        if fingerprint[0] == 0:
+            entry = _BM25CacheEntry(fingerprint=fingerprint, chunk_ids=[], bm25=None)
+            self._bm25_cache[domain] = entry
+            return [], None
+
+        corpus_stmt = select(DocChunk.id, DocChunk.section_title, DocChunk.content).order_by(
+            DocChunk.id.asc()
+        )
+        if domain:
+            corpus_stmt = corpus_stmt.where(DocChunk.domain == domain)
+        corpus_rows = (await db.execute(corpus_stmt)).all()
+
+        chunk_ids = [row[0] for row in corpus_rows]
+        tokenized_docs = [
+            tokenize_for_bm25(f"{title} {content}") or ["_"] for _, title, content in corpus_rows
+        ]
+        bm25 = BM25Okapi(tokenized_docs) if tokenized_docs else None
+        self._bm25_cache[domain] = _BM25CacheEntry(
+            fingerprint=fingerprint,
+            chunk_ids=chunk_ids,
+            bm25=bm25,
+        )
+        return chunk_ids, bm25
 
     async def retrieve_vector_only(
         self,
@@ -233,28 +311,20 @@ class HybridRagRetriever:
             )
             fts_ids = list((await db.scalars(fts_stmt)).all())
 
-        # 2) Python BM25Okapi with Korean bigram + identifier sub-tokenization
-        corpus_stmt = select(DocChunk.id, DocChunk.section_title, DocChunk.content)
-        if domain:
-            corpus_stmt = corpus_stmt.where(DocChunk.domain == domain)
-        corpus_rows = (await db.execute(corpus_stmt)).all()
-
+        # 2) Cached Python BM25Okapi with Korean bigram + identifier sub-tokenization
         bm25_ids: list[uuid.UUID] = []
         query_tokens = tokenize_for_bm25(query)
-        if corpus_rows and query_tokens:
-            tokenized_docs = [
-                tokenize_for_bm25(f"{title} {content}") or ["_"]
-                for _, title, content in corpus_rows
-            ]
-            bm25 = BM25Okapi(tokenized_docs)
-            scores = bm25.get_scores(query_tokens)
-            scored_pairs = [
-                (corpus_rows[i][0], float(scores[i]))
-                for i in range(len(corpus_rows))
-                if scores[i] > 0.0
-            ]
-            scored_pairs.sort(key=lambda pair: -pair[1])
-            bm25_ids = [cid for cid, _ in scored_pairs[:candidate_k]]
+        if query_tokens:
+            chunk_ids, bm25 = await self._get_or_build_bm25(db, domain=domain)
+            if bm25 is not None and chunk_ids:
+                scores = bm25.get_scores(query_tokens)
+                scored_pairs = [
+                    (chunk_ids[i], float(scores[i]))
+                    for i in range(len(chunk_ids))
+                    if scores[i] > 0.0
+                ]
+                scored_pairs.sort(key=lambda pair: -pair[1])
+                bm25_ids = [cid for cid, _ in scored_pairs[:candidate_k]]
 
         if fts_ids and bm25_ids:
             combined = fuse_rankings_rrf(fts_ids, bm25_ids, k=rrf_k, top_n=candidate_k)

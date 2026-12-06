@@ -169,6 +169,7 @@ class OpenAICompatibleLLMClient:
         self._http_client = http_client
         self._supports_response_format = True
         self._reasoning_compat_models: set[str] = set()
+        self._stream_unsupported_models: set[str] = set()
 
     def resolve_model(self, tier: ModelTier) -> str:
         return self._light_model if tier == "light" else self._strong_model
@@ -326,6 +327,19 @@ class OpenAICompatibleLLMClient:
         max_tokens: int,
         on_delta: StreamDeltaCallback | None,
     ) -> LLMResponse:
+        if model in self._stream_unsupported_models:
+            fallback_resp = await self.complete(
+                system_prompt,
+                user_prompt,
+                tier=tier,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=False,
+            )
+            if on_delta is not None and fallback_resp.content:
+                await on_delta(fallback_resp.content)
+            return fallback_resp
+
         url = f"{self._base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self._api_key}"}
         reasoning_compat = model in self._reasoning_compat_models
@@ -381,6 +395,7 @@ class OpenAICompatibleLLMClient:
                 finish_reason: str | None = None
                 prompt_tokens = 0
                 completion_tokens = 0
+                had_error_chunk = False
 
                 async for raw_line in response.aiter_lines():
                     line = raw_line.strip()
@@ -395,6 +410,9 @@ class OpenAICompatibleLLMClient:
                         continue
                     if not isinstance(chunk_obj, dict):
                         continue
+                    if "error" in chunk_obj and chunk_obj.get("error"):
+                        had_error_chunk = True
+                        break
                     if isinstance(chunk_obj.get("model"), str):
                         resolved_model = str(chunk_obj["model"])
                     usage = chunk_obj.get("usage")
@@ -418,9 +436,32 @@ class OpenAICompatibleLLMClient:
                                     if on_delta is not None:
                                         await on_delta(piece)
 
+                full_content = "".join(parts)
+                if not full_content.strip():
+                    logger.warning(
+                        "llm_stream_empty_fallback_to_non_stream",
+                        model=model,
+                        had_error_chunk=had_error_chunk,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                    )
+                    if prompt_tokens == 0 and completion_tokens == 0:
+                        self._stream_unsupported_models.add(model)
+                    fallback_resp = await self.complete(
+                        system_prompt,
+                        user_prompt,
+                        tier=tier,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=False,
+                    )
+                    if on_delta is not None and fallback_resp.content:
+                        await on_delta(fallback_resp.content)
+                    return fallback_resp
+
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 stream_resp = LLMResponse(
-                    content="".join(parts),
+                    content=full_content,
                     model=resolved_model,
                     finish_reason=finish_reason or "stop",
                     prompt_tokens=prompt_tokens,

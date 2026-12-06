@@ -135,7 +135,8 @@ class StudyTurn(Base):
     __table_args__ = (
         CheckConstraint(
             "turn_type IN ('brief_explain', 'question', 'user_answer', "
-            "'grade_feedback', 'deep_explain_code', 'deep_explain_fundamental', 'tradeoff_extra')",
+            "'grade_feedback', 'deep_explain_code', 'deep_explain_fundamental', "
+            "'tradeoff_extra', 'followup_qa')",
             name="turn_type_valid",
         ),
         Index("ix_study_turns_session_turn", "session_id", "turn_index"),

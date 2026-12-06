@@ -145,6 +145,7 @@ def create_app(
         app.state.session_factory = session_factory
         app.state.llm_client = resolved_llm
         app.state.embedding_client = resolved_embedder
+        app.state.rag_retriever = rag_retriever
         app.state.webhook_dispatcher = webhook_dispatcher or CeleryWebhookDispatcher()
         app.state.rate_limiter = resolved_limiter
         app.state.github_fetcher = resolved_gh_fetcher

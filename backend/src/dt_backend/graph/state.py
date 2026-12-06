@@ -15,6 +15,7 @@ TurnTypeLiteral = Literal[
     "deep_explain_code",
     "deep_explain_fundamental",
     "tradeoff_extra",
+    "followup_qa",
 ]
 
 MAX_DRILLDOWN_LEVEL = 2
@@ -109,6 +110,7 @@ class StudyState(TypedDict):
     drilldown_level: int
     retrieved_docs: list[CitationDocDict]
     current_question: str | None
+    current_expected_criteria: NotRequired[list[str]]
     last_user_answer: str | None
     reveal_requested: bool
     last_rubric: dict[str, object] | None
