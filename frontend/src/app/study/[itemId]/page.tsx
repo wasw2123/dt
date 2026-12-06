@@ -95,6 +95,13 @@ export default function StudySessionPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rateLimitedInfo, setRateLimitedInfo] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadStudySession = useCallback(async (isCancelled: () => boolean) => {
     if (!itemId) {
@@ -169,7 +176,7 @@ export default function StudySessionPage() {
     return () => {
       cancelled = true;
     };
-  }, [session?.session_id, session?.status]);
+  }, [session?.session_id, session?.status, session?.turns.length]);
 
   async function handleAbandonSession() {
     if (!session || session.status !== "active" || abandoning) {
@@ -213,8 +220,18 @@ export default function StudySessionPage() {
     setStreamingStage(initialLabels[action]);
 
     let hadError = false;
+    let receivedSession = false;
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
     try {
-      for await (const ev of streamStudyAction(session.session_id, action, text, conceptId)) {
+      for await (const ev of streamStudyAction(
+        session.session_id,
+        action,
+        text,
+        conceptId,
+        controller.signal,
+      )) {
         if (ev.event === "stage") {
           setStreamingStage(ev.data.message);
         } else if (ev.event === "delta") {
@@ -245,6 +262,7 @@ export default function StudySessionPage() {
             return { ...prev, turns: [...prev.turns, ev.data] };
           });
         } else if (ev.event === "session") {
+          receivedSession = true;
           setStreamingDraft(null);
           setSession(ev.data);
         } else if (ev.event === "error") {
@@ -253,10 +271,15 @@ export default function StudySessionPage() {
           setErrorMsg(ev.data.detail);
         }
       }
-      if ((action === "answer" || action === "ask") && !hadError) {
+      if (!receivedSession && !hadError) {
+        setErrorMsg("스트리밍 연결이 완료 전에 중단되었습니다. 입력 내용은 유지되었으니 다시 시도하세요.");
+      } else if ((action === "answer" || action === "ask") && receivedSession && !hadError) {
         setAnswer("");
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
       if (err instanceof DTClientError && err.status === 429) {
         setRateLimitedInfo(err.message);
       } else if (err instanceof DTClientError) {
@@ -265,6 +288,9 @@ export default function StudySessionPage() {
         setErrorMsg("스트리밍 처리 중 통신 오류가 발생했습니다.");
       }
     } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
       setStreamingDraft(null);
       setStreamingStage(null);
     }
@@ -275,8 +301,9 @@ export default function StudySessionPage() {
     if (!cleaned) {
       return;
     }
-    if (cleaned.toLowerCase().startsWith("/ask ")) {
-      const q = cleaned.slice(5).trim();
+    const askMatch = /^\/ask(?:\s+([\s\S]+))?$/i.exec(cleaned);
+    if (askMatch) {
+      const q = (askMatch[1] ?? "").trim();
       if (q) {
         void executeStreamAction("ask", q);
       }
@@ -292,7 +319,8 @@ export default function StudySessionPage() {
 
   function handleAskFollowup() {
     const raw = answer.trim();
-    const cleaned = raw.toLowerCase().startsWith("/ask ") ? raw.slice(5).trim() : raw;
+    const askMatch = /^\/ask(?:\s+([\s\S]+))?$/i.exec(raw);
+    const cleaned = askMatch ? (askMatch[1] ?? "").trim() : raw;
     if (!cleaned) {
       return;
     }

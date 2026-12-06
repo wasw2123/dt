@@ -1,5 +1,6 @@
 """Local dt CLI (`dt commit`, `dt code`, `dt list`, `dt study`, `dt status`) and aliases."""
 
+import re
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -189,8 +190,9 @@ def run_study_loop(
             )
             return state
 
-        if lowered.startswith("/ask"):
-            followup_q = cleaned[4:].strip()
+        ask_match = re.match(r"^/ask(?:\s+(.*))?$", cleaned, re.IGNORECASE | re.DOTALL)
+        if ask_match:
+            followup_q = (ask_match.group(1) or "").strip()
             if not followup_q:
                 console.print("[dim]사용법: /ask <궁금한 질문 내용>[/dim]")
                 continue
@@ -218,22 +220,29 @@ def run_study_loop(
 
         if lowered == "/multi" or cleaned.startswith('"""'):
             initial = ""
-            if cleaned.startswith('"""'):
-                after = cleaned[3:]
-                if after.endswith('"""') and len(after) >= 3:
-                    cleaned = after[:-3].strip()
+            try:
+                if cleaned.startswith('"""'):
+                    after = cleaned[3:]
+                    if after.endswith('"""') and len(after) >= 3:
+                        cleaned = after[:-3].strip()
+                    else:
+                        console.print(
+                            '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
+                            "빈 줄 2회를 입력하세요.[/dim]"
+                        )
+                        cleaned = _collect_multiline_answer(ask, initial_line=after.strip())
                 else:
                     console.print(
                         '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
                         "빈 줄 2회를 입력하세요.[/dim]"
                     )
-                    cleaned = _collect_multiline_answer(ask, initial_line=after.strip())
-            else:
+                    cleaned = _collect_multiline_answer(ask, initial_line=initial)
+            except KeyboardInterrupt:
                 console.print(
-                    '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
-                    "빈 줄 2회를 입력하세요.[/dim]"
+                    "\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. "
+                    f"아래 명령으로 재개하세요:\n  dt study {ingested_item_id}[/yellow]"
                 )
-                cleaned = _collect_multiline_answer(ask, initial_line=initial)
+                return state
             if not cleaned:
                 console.print("[dim]입력이 비어 있어 제출을 취소했습니다.[/dim]")
                 continue

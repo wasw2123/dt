@@ -40,19 +40,33 @@ jobs:
           uv run python -c "
           import ast, pathlib, sys
           bad = []
+          def check_ann(p, ann):
+              if ann is None:
+                  return
+              if isinstance(ann, ast.Name) and ann.id == 'dict':
+                  bad.append((str(p), ann.lineno, 'bare dict'))
+              elif isinstance(ann, ast.Subscript):
+                  check_ann(p, ann.slice)
+              elif isinstance(ann, ast.Tuple | ast.List):
+                  for elt in ann.elts:
+                      check_ann(p, elt)
+              elif isinstance(ann, ast.BinOp):
+                  check_ann(p, ann.left)
+                  check_ann(p, ann.right)
           for root in ('packages', 'backend', 'cli', 'tests'):
               for p in pathlib.Path(root).rglob('*.py'):
                   tree = ast.parse(p.read_text())
                   for node in ast.walk(tree):
                       if isinstance(node, ast.Name) and node.id == 'Any':
                           bad.append((str(p), node.lineno, 'Any'))
+                      if isinstance(node, ast.Attribute) and node.attr == 'Any':
+                          bad.append((str(p), node.lineno, 'attr.Any'))
                       if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                          anns = [a.annotation for a in node.args.args + node.args.kwonlyargs if a.annotation]
-                          if node.returns:
-                              anns.append(node.returns)
-                          for ann in anns:
-                              if isinstance(ann, ast.Name) and ann.id == 'dict':
-                                  bad.append((str(p), ann.lineno, 'bare dict'))
+                          for a in node.args.args + node.args.kwonlyargs:
+                              check_ann(p, a.annotation)
+                          check_ann(p, node.returns)
+                      if isinstance(node, ast.AnnAssign):
+                          check_ann(p, node.annotation)
           print('PYTHON_BAD_COUNT:', len(bad))
           for item in bad[:20]:
               print(item)
@@ -61,6 +75,59 @@ jobs:
 
       - name: Run unit, shared, CLI, and eval-metrics test suites
         run: uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
+
+  backend-db-integration:
+    name: Backend DB & Redis Integration (Alembic, GIN, Auth, SSE)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: dt_user
+          POSTGRES_PASSWORD: dt_password
+          POSTGRES_DB: deep_teaching_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync workspace dependencies
+        run: uv sync --frozen
+
+      - name: Run PostgreSQL + Redis integration & migration round-trip suite
+        env:
+          DATABASE_URL: postgresql+asyncpg://dt_user:dt_password@127.0.0.1:5433/deep_teaching_test
+          TEST_DATABASE_URL: postgresql+asyncpg://dt_user:dt_password@127.0.0.1:5433/deep_teaching_test
+          REDIS_URL: redis://127.0.0.1:6380/0
+        run: >-
+          uv run pytest
+          tests/backend/integration/test_m1_1_db_and_health.py
+          tests/backend/integration/test_m3_2_observability_and_metrics.py
+          tests/backend/integration/test_ux_ops_improvements.py
+          -v
 
   frontend:
     name: Frontend (TypeScript Strict, Zero-any, Next.js Build)
@@ -84,9 +151,12 @@ jobs:
           python3 -c "
           import pathlib, re, sys
           bad = []
+          pat = re.compile(
+              r'(\b:\s*any\b|\bas\s+any\b|<any>|,\s*any\s*>|\bany\[\]|dangerouslySetInnerHTML|\.innerHTML\b|\beval\s*\(|\bnew\s+Function\s*\()'
+          )
           for p in pathlib.Path('frontend/src').rglob('*.ts*'):
               for i, line in enumerate(p.read_text().splitlines(), 1):
-                  if re.search(r'\b:\s*any\b|\bas\s+any\b|<any>|dangerouslySetInnerHTML', line):
+                  if pat.search(line):
                       bad.append((str(p), i, line.strip()))
           print('TS_BAD_COUNT:', len(bad))
           for item in bad[:20]:

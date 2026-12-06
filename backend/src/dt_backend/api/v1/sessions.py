@@ -100,6 +100,7 @@ async def _ensure_session_for_stream(
     session_id: uuid.UUID,
     user_id: uuid.UUID,
     allow_completed: bool = False,
+    concept_id: uuid.UUID | None = None,
 ) -> None:
     session = await db.scalar(
         select(StudySession).where(
@@ -120,6 +121,11 @@ async def _ensure_session_for_stream(
                 if session.status == "abandoned"
                 else "이미 종료된 학습 세션입니다."
             ),
+        )
+    if concept_id is not None and str(concept_id) not in (session.target_concept_ids or []):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="해당 세션에 속하지 않는 개념입니다.",
         )
 
 
@@ -416,6 +422,9 @@ async def _stream_session_action(
             worker_task.cancel()
             with contextlib.suppress(BaseException):
                 await worker_task
+        elif not worker_task.cancelled():
+            with contextlib.suppress(BaseException):
+                _ = worker_task.exception()
         if request_id is not None:
             structlog.contextvars.clear_contextvars()
 
@@ -506,6 +515,7 @@ async def ask_session_followup_stream(
         session_id=session_id,
         user_id=current_user.id,
         allow_completed=True,
+        concept_id=payload.concept_id,
     )
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     raw_request_id: object = getattr(request.state, "request_id", None)
@@ -551,16 +561,17 @@ async def request_session_tradeoff_stream(
     payload: TradeoffRequest | None = None,
 ) -> StreamingResponse:
     """Stream on-demand `tradeoff_extra` note deltas as SSE."""
+    concept_id = payload.concept_id if payload is not None else None
     await _ensure_session_for_stream(
         db,
         session_id=session_id,
         user_id=current_user.id,
         allow_completed=True,
+        concept_id=concept_id,
     )
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     raw_request_id: object = getattr(request.state, "request_id", None)
     request_id = raw_request_id if isinstance(raw_request_id, str) and raw_request_id else None
-    concept_id = payload.concept_id if payload is not None else None
 
     async def _run_tradeoff(stream_db: AsyncSession) -> SessionStateResponse:
         return await _session_service.generate_tradeoff_extra(

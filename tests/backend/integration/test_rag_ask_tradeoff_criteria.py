@@ -106,11 +106,11 @@ async def test_rag_bm25_cache_followup_ask_tradeoff_and_expected_criteria_e2e() 
             # Item 5A: Expanded corpus has >= 40 chunks across all 5 domains
             assert seed_summary.doc_chunks_upserted >= 40
 
-            # Item 5A: BM25 cache hit on repeat queries + auto invalidation on same-length edit
+            # Item 5A: Symptom-based queries (non-spoon-fed) + BM25 cache hit/invalidation
             hits_1 = await retriever.retrieve(
                 db,
                 embedder,
-                "JSONB jsonb_path_ops 포함 연산자 @> GIN 인덱스",
+                "배열이 들어있는 JSON 컬럼 포함 조건 검색이 느릴 때 어떤 역색인 옵션을 써야 하나",
                 domain="db-sql",
                 top_k=3,
             )
@@ -119,11 +119,27 @@ async def test_rag_bm25_cache_followup_ask_tradeoff_and_expected_criteria_e2e() 
             assert any("jsonb_path_ops" in h.section_title for h in hits_1)
 
             hits_2 = await retriever.retrieve(
-                db, embedder, "MVCC Autovacuum Dead Tuple 정리", domain="db-sql", top_k=3
+                db,
+                embedder,
+                "UPDATE와 DELETE 반복으로 테이블 용량이 불어나고 이전 버전 행이 남음",
+                domain="db-sql",
+                top_k=3,
             )
             assert retriever.bm25_cache_misses == 1
             assert retriever.bm25_cache_hits == 1
             assert any("MVCC" in h.section_title for h in hits_2)
+
+            # L3: Empty string domain normalizes to None & unknown 0-row domain is not cached
+            await retriever.retrieve(db, embedder, "트랜잭션 격리 수준", domain="", top_k=3)
+            misses_before_none = retriever.bm25_cache_misses
+            hits_before_none = retriever.bm25_cache_hits
+            await retriever.retrieve(db, embedder, "트랜잭션 격리 수준", domain=None, top_k=3)
+            assert retriever.bm25_cache_misses == misses_before_none
+            assert retriever.bm25_cache_hits == hits_before_none + 1
+            await retriever.retrieve(
+                db, embedder, "알 수 없는 도메인", domain="nonexistent-xyz", top_k=3
+            )
+            assert "nonexistent-xyz" not in retriever._bm25_cache
 
             # In-place same-length content edit must invalidate the DB fingerprint hash
             sample_chunk = await db.scalar(
@@ -135,18 +151,19 @@ async def test_rag_bm25_cache_followup_ask_tradeoff_and_expected_criteria_e2e() 
             sample_chunk.content = flipped_prefix + orig_content[1:]
             await db.commit()
 
+            misses_before_edit = retriever.bm25_cache_misses
             await retriever.retrieve(db, embedder, "B-tree 인덱스", domain="db-sql", top_k=3)
-            assert retriever.bm25_cache_misses == 2
+            assert retriever.bm25_cache_misses == misses_before_edit + 1
 
             # Restore original chunk content
             sample_chunk.content = orig_content
             await db.commit()
 
-            # Verify another newly added domain section (Redis Lua ZSET)
+            # Verify another newly added domain section with symptom-based query
             lua_hits = await retriever.retrieve(
                 db,
                 embedder,
-                "Redis Lua EVAL ZSET 슬라이딩 윈도우 Rate Limit",
+                "초당 요청 제한을 개별 명령으로 나눠 짰더니 동시 요청에서 한도를 초과해 통과됨",
                 domain="cache-queue",
                 top_k=3,
             )
@@ -327,7 +344,7 @@ async def test_rag_bm25_cache_followup_ask_tradeoff_and_expected_criteria_e2e() 
                 assert "<untrusted_data_" in captured_ask_prompts[0]
                 assert raw_secret not in captured_ask_prompts[0]
 
-                # Session remains active on the EXACT same question; mastery untouched
+                # Session stays active on the same question; mastery untouched & secret DB-masked
                 sess_payload = [p for n, p in ask_events if n == "session"][-1]
                 assert sess_payload["status"] == "active"
                 assert sess_payload["current_question"] == initial_q
@@ -341,8 +358,19 @@ async def test_rag_bm25_cache_followup_ask_tradeoff_and_expected_criteria_e2e() 
                     assert m_after_ask is not None
                     assert m_after_ask.status == "partial"
                     assert m_after_ask.pass_streak == 0
+                    persisted_ask = await db.scalar(
+                        select(StudyTurn).where(
+                            StudyTurn.session_id == uuid.UUID(session_id),
+                            StudyTurn.turn_type == "followup_qa",
+                        )
+                    )
+                    assert persisted_ask is not None
+                    assert raw_secret not in json.dumps(
+                        persisted_ask.rubric_result, ensure_ascii=False
+                    )
+                    assert raw_secret not in persisted_ask.content
 
-                # IDOR & foreign concept_id protections on /ask and /tradeoff
+                # IDOR, foreign concept_id (incl. pre-stream HTTP 404), and Cookie CSRF checks
                 r_idor_ask = await client.post(
                     f"/api/v1/sessions/{session_id}/ask",
                     headers=atk_headers,
@@ -362,6 +390,42 @@ async def test_rag_bm25_cache_followup_ask_tradeoff_and_expected_criteria_e2e() 
                     json={"question": "타 개념 프로빙", "concept_id": str(c_cors_id)},
                 )
                 assert r_foreign_cid.status_code == 404
+                r_foreign_stream_ask = await client.post(
+                    f"/api/v1/sessions/{session_id}/ask/stream",
+                    headers=owner_headers,
+                    json={"question": "타 개념 스트림", "concept_id": str(c_cors_id)},
+                )
+                assert r_foreign_stream_ask.status_code == 404
+                r_foreign_stream_to = await client.post(
+                    f"/api/v1/sessions/{session_id}/tradeoff/stream",
+                    headers=owner_headers,
+                    json={"concept_id": str(c_cors_id)},
+                )
+                assert r_foreign_stream_to.status_code == 404
+
+                # Cookie CSRF check on /ask and /tradeoff
+                c_login = await client.post(
+                    "/api/v1/auth/token-login",
+                    headers={"Origin": "http://localhost:3000"},
+                    json={"api_token": owner_tok},
+                )
+                assert c_login.status_code == 200
+                c_cookie = {"dt_session": c_login.cookies["dt_session"]}
+                assert (
+                    await client.post(
+                        f"/api/v1/sessions/{session_id}/ask",
+                        cookies=c_cookie,
+                        headers={"Origin": "https://evil.example"},
+                        json={"question": "csrf test"},
+                    )
+                ).status_code == 403
+                assert (
+                    await client.post(
+                        f"/api/v1/sessions/{session_id}/tradeoff",
+                        cookies=c_cookie,
+                        headers={"Origin": "https://evil.example"},
+                    )
+                ).status_code == 403
 
                 # Now submit real answer -> LangGraph resumes seamlessly & injects expected_criteria
                 r_ans = await client.post(

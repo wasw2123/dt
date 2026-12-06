@@ -161,23 +161,24 @@ class HybridRagRetriever:
         *,
         domain: str | None,
     ) -> tuple[list[uuid.UUID], BM25Okapi | None]:
-        fingerprint = await self._compute_corpus_fingerprint(db, domain=domain)
-        cached = self._bm25_cache.get(domain)
+        cache_key = (domain or "").strip() or None
+        fingerprint = await self._compute_corpus_fingerprint(db, domain=cache_key)
+        cached = self._bm25_cache.get(cache_key)
         if cached is not None and cached.fingerprint == fingerprint:
             self.bm25_cache_hits += 1
             return cached.chunk_ids, cached.bm25
 
         self.bm25_cache_misses += 1
         if fingerprint[0] == 0:
-            entry = _BM25CacheEntry(fingerprint=fingerprint, chunk_ids=[], bm25=None)
-            self._bm25_cache[domain] = entry
+            # Avoid caching empty results for unknown/arbitrary domain keys
+            self._bm25_cache.pop(cache_key, None)
             return [], None
 
         corpus_stmt = select(DocChunk.id, DocChunk.section_title, DocChunk.content).order_by(
             DocChunk.id.asc()
         )
-        if domain:
-            corpus_stmt = corpus_stmt.where(DocChunk.domain == domain)
+        if cache_key:
+            corpus_stmt = corpus_stmt.where(DocChunk.domain == cache_key)
         corpus_rows = (await db.execute(corpus_stmt)).all()
 
         chunk_ids = [row[0] for row in corpus_rows]
@@ -185,7 +186,10 @@ class HybridRagRetriever:
             tokenize_for_bm25(f"{title} {content}") or ["_"] for _, title, content in corpus_rows
         ]
         bm25 = BM25Okapi(tokenized_docs) if tokenized_docs else None
-        self._bm25_cache[domain] = _BM25CacheEntry(
+        if len(self._bm25_cache) >= 32 and cache_key not in self._bm25_cache:
+            oldest_key = next(iter(self._bm25_cache))
+            self._bm25_cache.pop(oldest_key, None)
+        self._bm25_cache[cache_key] = _BM25CacheEntry(
             fingerprint=fingerprint,
             chunk_ids=chunk_ids,
             bm25=bm25,

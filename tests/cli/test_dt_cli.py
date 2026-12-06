@@ -1151,3 +1151,131 @@ def test_cli_study_ask_local_secret_masking_and_idempotent_tradeoff(
     assert tradeoff_count == 2
     assert "쓰기 증폭" in res.output
     assert "이미 해당 개념의 트레이드오프" in res.output
+
+
+def test_cli_security_hardening_atomic_config_ask_boundary_and_multi_ctrl_c(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1) Pre-existing default-umask config is atomically tightened to 0600 without altering parent
+    parent_dir = tmp_path / "existing_dir"
+    parent_dir.mkdir()
+    orig_parent_mode = parent_dir.stat().st_mode & 0o777
+    cfg_file = parent_dir / "config.toml"
+    cfg_file.write_text('api_url = "http://old"\n', encoding="utf-8")
+
+    def _me_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") == "Bearer dt_live_bad":
+            return httpx.Response(401, json={"detail": "bad token"})
+        return httpx.Response(
+            200,
+            json={
+                "id": str(uuid.uuid4()),
+                "email": "owner@deep-teaching.local",
+                "auth_provider": "local",
+                "external_sub": None,
+                "is_demo": False,
+                "expires_at": None,
+            },
+        )
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_me_handler)),
+    )
+    runner = CliRunner()
+
+    # 401 failure during dt init MUST NOT overwrite config file
+    res_fail = runner.invoke(
+        cli_main.app,
+        [
+            "init",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_bad",
+            "--config-path",
+            str(cfg_file),
+        ],
+    )
+    assert res_fail.exit_code != 0
+    assert "http://old" in cfg_file.read_text(encoding="utf-8")
+
+    # Valid dt init atomically tightens file to 0600 while preserving existing parent dir mode
+    res_ok = runner.invoke(
+        cli_main.app,
+        [
+            "init",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_good_token_1234567890",
+            "--config-path",
+            str(cfg_file),
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert (cfg_file.stat().st_mode & 0o777) == 0o600
+    assert (parent_dir.stat().st_mode & 0o777) == orig_parent_mode
+
+    # 2) "/asking ..." is NOT hijacked as /ask, and Ctrl+C inside /multi exits cleanly
+    item_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    concept_id = uuid.uuid4()
+    now_iso = "2026-12-07T04:45:00Z"
+    seen_paths: list[str] = []
+
+    base_session: dict[str, object] = {
+        "session_id": str(session_id),
+        "ingested_item_id": str(item_id),
+        "status": "active",
+        "resumed": False,
+        "current_concept_index": 0,
+        "total_concepts": 1,
+        "target_concepts": [
+            {
+                "concept_id": str(concept_id),
+                "slug": "db-composite-index-column-order",
+                "domain": "db-sql",
+                "name": "복합 인덱스 컬럼 순서",
+                "current_status": "partial",
+            }
+        ],
+        "current_question": "질문입니다.",
+        "started_at": now_iso,
+        "completed_at": None,
+        "new_turns": [],
+        "turns": [],
+    }
+
+    def _study_handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, json=base_session)
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_study_handler)),
+    )
+
+    step_calls = 0
+
+    def _prompt_with_ctrl_c(_msg: str) -> str:
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+            return "/asking is a normal word, not a slash command"
+        if step_calls == 2:
+            return "/multi"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_main, "_prompt_fn", _prompt_with_ctrl_c)
+    res_study = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_study.exit_code == 0, res_study.output
+    assert any(p.endswith("/answer") for p in seen_paths)
+    assert not any(p.endswith("/ask") for p in seen_paths)
+    assert "체크포인트에 저장되었습니다" in res_study.output

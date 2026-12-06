@@ -188,7 +188,9 @@ export async function createApiToken(
     method: "POST",
     body: JSON.stringify({
       name,
-      ...(expiresInDays ? { expires_in_days: expiresInDays } : {}),
+      ...(expiresInDays !== undefined && expiresInDays !== null
+        ? { expires_in_days: expiresInDays }
+        : {}),
     }),
   });
 }
@@ -275,7 +277,12 @@ function parseSseBlock(block: string): StudySSEEvent | null {
     return null;
   }
 
-  const parsed: unknown = JSON.parse(dataLines.join("\n"));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(dataLines.join("\n"));
+  } catch {
+    return null;
+  }
   if (eventName === "stage") {
     return { event: "stage", data: parsed as { stage: string; message: string } };
   }
@@ -307,6 +314,7 @@ export async function* streamStudyAction(
   action: StreamStudyActionType,
   text?: string,
   conceptId?: string,
+  signal?: AbortSignal,
 ): AsyncGenerator<StudySSEEvent, void, void> {
   const encodedId = encodeURIComponent(sessionId);
   let path: string;
@@ -330,6 +338,7 @@ export async function* streamStudyAction(
   const resp = await fetch(`${resolveApiBaseUrl()}${path}`, {
     method: "POST",
     credentials: "include",
+    signal,
     headers: bodyPayload ? { "Content-Type": "application/json" } : undefined,
     body: bodyPayload ? JSON.stringify(bodyPayload) : undefined,
   });
@@ -344,14 +353,16 @@ export async function* streamStudyAction(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let streamCompleted = false;
 
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
+        streamCompleted = true;
         break;
       }
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
       let separatorIdx = buffer.indexOf("\n\n");
       while (separatorIdx !== -1) {
@@ -375,6 +386,9 @@ export async function* streamStudyAction(
       }
     }
   } finally {
+    if (!streamCompleted) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }

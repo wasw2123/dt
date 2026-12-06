@@ -160,33 +160,34 @@ export function DiffViewer({
       return;
     }
     const nextState: Record<string, boolean> = {};
-    for (const sec of sections) {
-      nextState[sec.filePath] = !matchesEvidence(sec.filePath, activeCodeEvidence);
-    }
+    orderedSections.forEach((sec, idx) => {
+      nextState[`${sec.filePath}#${idx}`] = !matchesEvidence(sec.filePath, activeCodeEvidence);
+    });
     setCollapsedFiles(nextState);
-  }, [sections, activeCodeEvidence]);
+  }, [orderedSections, activeCodeEvidence]);
 
-  function toggleFile(filePath: string) {
-    setCollapsedFiles((prev) => ({ ...prev, [filePath]: !prev[filePath] }));
+  function toggleFile(sectionKey: string) {
+    setCollapsedFiles((prev) => ({ ...prev, [sectionKey]: !prev[sectionKey] }));
   }
 
-  function jumpToFile(filePath: string) {
+  function jumpToFile(sectionKey: string) {
     setShowContexts(false);
-    setCollapsedFiles((prev) => ({ ...prev, [filePath]: false }));
+    setCollapsedFiles((prev) => ({ ...prev, [sectionKey]: false }));
     setTimeout(() => {
-      sectionRefs.current[filePath]?.scrollIntoView({ behavior: "smooth", block: "start" });
+      sectionRefs.current[sectionKey]?.scrollIntoView({ behavior: "smooth", block: "start" });
     }, 30);
   }
 
   const allCollapsed =
-    orderedSections.length > 0 && orderedSections.every((sec) => Boolean(collapsedFiles[sec.filePath]));
+    orderedSections.length > 0 &&
+    orderedSections.every((sec, idx) => Boolean(collapsedFiles[`${sec.filePath}#${idx}`]));
 
   function toggleAllFiles() {
     const targetCollapsed = !allCollapsed;
     const nextState: Record<string, boolean> = {};
-    for (const sec of orderedSections) {
-      nextState[sec.filePath] = targetCollapsed;
-    }
+    orderedSections.forEach((sec, idx) => {
+      nextState[`${sec.filePath}#${idx}`] = targetCollapsed;
+    });
     setCollapsedFiles(nextState);
   }
 
@@ -267,14 +268,15 @@ export function DiffViewer({
 
         {orderedSections.length > 1 && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
-            {orderedSections.map((sec) => {
+            {orderedSections.map((sec, secIdx) => {
+              const sectionKey = `${sec.filePath}#${secIdx}`;
               const isRelated = matchesEvidence(sec.filePath, activeCodeEvidence);
               const shortName = sec.filePath.split("/").slice(-2).join("/");
               return (
                 <button
-                  key={sec.filePath}
+                  key={sectionKey}
                   type="button"
-                  onClick={() => jumpToFile(sec.filePath)}
+                  onClick={() => jumpToFile(sectionKey)}
                   title={sec.filePath}
                   className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] transition ${
                     isRelated
@@ -297,14 +299,15 @@ export function DiffViewer({
         {!showContexts ? (
           orderedSections.length > 0 ? (
             <div className="space-y-3">
-              {orderedSections.map((sec) => {
+              {orderedSections.map((sec, secIdx) => {
+                const sectionKey = `${sec.filePath}#${secIdx}`;
                 const isRelated = matchesEvidence(sec.filePath, activeCodeEvidence);
-                const isCollapsed = Boolean(collapsedFiles[sec.filePath]);
+                const isCollapsed = Boolean(collapsedFiles[sectionKey]);
                 return (
                   <div
-                    key={sec.filePath}
+                    key={sectionKey}
                     ref={(el) => {
-                      sectionRefs.current[sec.filePath] = el;
+                      sectionRefs.current[sectionKey] = el;
                     }}
                     className={`overflow-hidden rounded-lg border ${
                       isRelated ? "border-sky-500/70" : "border-slate-800"
@@ -312,7 +315,7 @@ export function DiffViewer({
                   >
                     <button
                       type="button"
-                      onClick={() => toggleFile(sec.filePath)}
+                      onClick={() => toggleFile(sectionKey)}
                       className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-[11px] ${
                         isRelated
                           ? "bg-sky-950/80 text-sky-100"

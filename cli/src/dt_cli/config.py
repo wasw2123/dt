@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
@@ -99,13 +100,15 @@ def load_cli_config(
 
 
 def save_cli_config(config: CLIConfig, *, config_path: Path | None = None) -> Path:
-    """Persist CLI configuration to TOML with strict owner-only 0600 permissions."""
+    """Persist CLI configuration atomically to TOML with strict owner-only 0600 permissions."""
     target = config_path or DEFAULT_CONFIG_PATH
+    parent_existed = target.parent.exists()
     target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(target.parent, 0o700)
-    except OSError:
-        pass
+    if not parent_existed or target.parent.resolve() == DEFAULT_CONFIG_PATH.parent.resolve():
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
 
     lines = [
         f"api_url = {json.dumps(config.api_url)}",
@@ -115,13 +118,23 @@ def save_cli_config(config: CLIConfig, *, config_path: Path | None = None) -> Pa
         lines.insert(1, f"api_token = {json.dumps(config.api_token.strip())}")
 
     content = "\n".join(lines) + "\n"
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp_path = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
     try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
-    finally:
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
         try:
-            os.chmod(target, 0o600)
+            tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+        raise
     return target
