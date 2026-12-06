@@ -142,6 +142,64 @@ class MasteryOverview(BaseModel):
     concepts: list[ConceptMasteryItem]
 
 
+class CurrentUserProfile(BaseModel):
+    id: str
+    email: str | None = None
+    auth_provider: str
+    is_demo: bool = False
+
+
+class TurnStageMetrics(BaseModel):
+    turn_type: str
+    turn_count: int
+    llm_calls: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    total_latency_ms: int
+    avg_latency_ms: int
+    estimated_usd: float
+
+
+class ModelUsageMetrics(BaseModel):
+    model: str
+    llm_calls: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    total_latency_ms: int
+    estimated_usd: float
+
+
+class SessionMetricsResponse(BaseModel):
+    session_id: uuid.UUID
+    ingested_item_id: uuid.UUID
+    status: str
+    turn_count: int
+    llm_calls: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    total_latency_ms: int
+    estimated_usd: float
+    by_stage: list[TurnStageMetrics] = Field(default_factory=list)
+    by_model: list[ModelUsageMetrics] = Field(default_factory=list)
+
+
+class UserUsageMetricsResponse(BaseModel):
+    window_days: int
+    session_count: int
+    completed_session_count: int
+    turn_count: int
+    llm_calls: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    total_latency_ms: int
+    estimated_usd: float
+    by_model: list[ModelUsageMetrics] = Field(default_factory=list)
+
+
 def _extract_error_detail(resp: httpx.Response) -> str:
     try:
         body = resp.json()
@@ -275,3 +333,27 @@ class DTAPIClient:
             params["status"] = status_filter
         resp = self._request("GET", "/api/v1/mastery", params=params or None)
         return MasteryOverview.model_validate(resp.json())
+
+    def get_me(self) -> CurrentUserProfile:
+        resp = self._request("GET", "/api/v1/me")
+        return CurrentUserProfile.model_validate(resp.json())
+
+    def skip_queue_item(self, item_id: uuid.UUID) -> QueueItemSummary:
+        resp = self._request("POST", f"/api/v1/queue/{item_id}/skip")
+        return QueueItemSummary.model_validate(resp.json())
+
+    def restore_queue_item(self, item_id: uuid.UUID) -> QueueItemSummary:
+        resp = self._request("POST", f"/api/v1/queue/{item_id}/restore")
+        return QueueItemSummary.model_validate(resp.json())
+
+    def abandon_session(self, session_id: uuid.UUID) -> SessionState:
+        resp = self._request("POST", f"/api/v1/sessions/{session_id}/abandon")
+        return SessionState.model_validate(resp.json())
+
+    def get_usage_metrics(self, *, days: int = 30) -> UserUsageMetricsResponse:
+        resp = self._request("GET", "/api/v1/metrics/usage", params={"days": days})
+        return UserUsageMetricsResponse.model_validate(resp.json())
+
+    def get_session_metrics(self, session_id: uuid.UUID) -> SessionMetricsResponse:
+        resp = self._request("GET", f"/api/v1/metrics/sessions/{session_id}")
+        return SessionMetricsResponse.model_validate(resp.json())

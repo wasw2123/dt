@@ -1,19 +1,27 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { DiffViewer } from "@/components/DiffViewer";
+import { MarkdownContent } from "@/components/MarkdownContent";
 import { StatusBadge } from "@/components/StatusBadge";
 import {
+  abandonStudySession,
   DTClientError,
   getQueueItemDetail,
+  getSessionMetrics,
   getStudySession,
   isSafeHttpUrl,
   startOrResumeStudySession,
   streamStudyAction,
 } from "@/lib/api";
-import type { QueueItemDetail, SessionState, StudyTurnItem } from "@/lib/types";
+import type {
+  QueueItemDetail,
+  SessionMetricsResponse,
+  SessionState,
+  StudyTurnItem,
+} from "@/lib/types";
 
 const TURN_STYLE: Record<
   string,
@@ -62,14 +70,23 @@ function drilldownLabel(level: number): string {
 }
 
 export default function StudySessionPage() {
+  const router = useRouter();
   const params = useParams<{ itemId: string }>();
   const itemId = typeof params.itemId === "string" ? params.itemId : "";
 
   const [item, setItem] = useState<QueueItemDetail | null>(null);
   const [session, setSession] = useState<SessionState | null>(null);
+  const [sessionMetrics, setSessionMetrics] = useState<SessionMetricsResponse | null>(null);
   const [answer, setAnswer] = useState("");
   const [loadingInit, setLoadingInit] = useState(true);
   const [streamingStage, setStreamingStage] = useState<string | null>(null);
+  const [streamingDraft, setStreamingDraft] = useState<{
+    turn_type: string;
+    concept_id: string;
+    text: string;
+  } | null>(null);
+  const [confirmAbandon, setConfirmAbandon] = useState(false);
+  const [abandoning, setAbandoning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rateLimitedInfo, setRateLimitedInfo] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -127,7 +144,48 @@ export default function StudySessionPage() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [session?.turns.length, streamingStage]);
+  }, [session?.turns.length, streamingStage, streamingDraft?.text]);
+
+  useEffect(() => {
+    if (!session || session.status !== "completed") {
+      setSessionMetrics(null);
+      return;
+    }
+    let cancelled = false;
+    getSessionMetrics(session.session_id)
+      .then((metrics) => {
+        if (!cancelled) {
+          setSessionMetrics(metrics);
+        }
+      })
+      .catch(() => {
+        // Non-fatal observability panel error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.session_id, session?.status]);
+
+  async function handleAbandonSession() {
+    if (!session || session.status !== "active" || abandoning) {
+      return;
+    }
+    if (!confirmAbandon) {
+      setConfirmAbandon(true);
+      return;
+    }
+    setAbandoning(true);
+    setErrorMsg(null);
+    try {
+      await abandonStudySession(session.session_id);
+      router.push("/");
+    } catch (err) {
+      setErrorMsg(err instanceof DTClientError ? err.message : "세션 중단 처리에 실패했습니다.");
+      setConfirmAbandon(false);
+    } finally {
+      setAbandoning(false);
+    }
+  }
 
   async function executeStreamAction(action: "answer" | "reveal", text?: string) {
     if (!session || streamingStage) {
@@ -135,6 +193,8 @@ export default function StudySessionPage() {
     }
     setErrorMsg(null);
     setRateLimitedInfo(null);
+    setConfirmAbandon(false);
+    setStreamingDraft(null);
     setStreamingStage(action === "answer" ? "답변 전송 중..." : "심화 해설 요청 중...");
 
     let hadError = false;
@@ -142,7 +202,23 @@ export default function StudySessionPage() {
       for await (const ev of streamStudyAction(session.session_id, action, text)) {
         if (ev.event === "stage") {
           setStreamingStage(ev.data.message);
+        } else if (ev.event === "delta") {
+          setStreamingDraft((prev) => {
+            if (
+              prev &&
+              prev.turn_type === ev.data.turn_type &&
+              prev.concept_id === ev.data.concept_id
+            ) {
+              return { ...prev, text: prev.text + ev.data.chunk };
+            }
+            return {
+              turn_type: ev.data.turn_type,
+              concept_id: ev.data.concept_id,
+              text: ev.data.chunk,
+            };
+          });
         } else if (ev.event === "turn") {
+          setStreamingDraft(null);
           setSession((prev) => {
             if (!prev) {
               return prev;
@@ -154,9 +230,11 @@ export default function StudySessionPage() {
             return { ...prev, turns: [...prev.turns, ev.data] };
           });
         } else if (ev.event === "session") {
+          setStreamingDraft(null);
           setSession(ev.data);
         } else if (ev.event === "error") {
           hadError = true;
+          setStreamingDraft(null);
           setErrorMsg(ev.data.detail);
         }
       }
@@ -172,6 +250,7 @@ export default function StudySessionPage() {
         setErrorMsg("스트리밍 처리 중 통신 오류가 발생했습니다.");
       }
     } finally {
+      setStreamingDraft(null);
       setStreamingStage(null);
     }
   }
@@ -199,6 +278,12 @@ export default function StudySessionPage() {
   for (const c of session?.target_concepts ?? []) {
     conceptNameById[c.concept_id] = `${c.name} (${c.slug})`;
   }
+  const activeConcept =
+    session && session.target_concepts.length > 0
+      ? (session.target_concepts[
+          Math.min(session.current_concept_index, session.target_concepts.length - 1)
+        ] ?? null)
+      : null;
 
   function renderTurn(turn: StudyTurnItem) {
     if (turn.turn_type === "user_answer") {
@@ -242,7 +327,7 @@ export default function StudySessionPage() {
           <span className="font-mono text-[11px] text-slate-500">{conceptTitle}</span>
         </div>
 
-        <p className="mt-3 whitespace-pre-wrap text-slate-800">{turn.content}</p>
+        <MarkdownContent content={turn.content} className="mt-3" />
 
         {turn.turn_type === "grade_feedback" && turn.rubric_result && (
           <div className="mt-3 space-y-1.5 rounded-lg border border-slate-200 bg-white p-3 text-xs">
@@ -344,6 +429,21 @@ export default function StudySessionPage() {
                   <span className="max-w-44 truncate text-slate-700">{c.name}</span>
                 </span>
               ))}
+              {session.status === "active" && (
+                <button
+                  type="button"
+                  disabled={abandoning || streamingStage !== null}
+                  onClick={() => void handleAbandonSession()}
+                  onBlur={() => setConfirmAbandon(false)}
+                  className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                    confirmAbandon
+                      ? "border-rose-400 bg-rose-600 text-white hover:bg-rose-700"
+                      : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"
+                  }`}
+                >
+                  {abandoning ? "중단 중..." : confirmAbandon ? "세션 포기 확인" : "세션 중단"}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -353,7 +453,11 @@ export default function StudySessionPage() {
         {/* Left Pane: Diff & AST Function Context Viewer */}
         <div className="lg:col-span-5 lg:h-[calc(100vh-110px)] lg:sticky lg:top-20">
           {item ? (
-            <DiffViewer item={item} />
+            <DiffViewer
+              item={item}
+              activeConceptName={activeConcept?.name ?? null}
+              activeCodeEvidence={activeConcept?.code_evidence ?? null}
+            />
           ) : (
             <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
               {loadingInit ? "코드 변경 내역을 불러오는 중..." : "항목 정보를 찾을 수 없습니다."}
@@ -403,6 +507,19 @@ export default function StudySessionPage() {
 
             {session?.turns.map((turn) => renderTurn(turn))}
 
+            {streamingDraft && (
+              <article className="rounded-xl border border-sky-200 bg-sky-50/40 p-4 text-sm leading-6 shadow-2xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="rounded bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-900">
+                    {TURN_STYLE[streamingDraft.turn_type]?.title ?? streamingDraft.turn_type} (실시간
+                    생성 중)
+                  </span>
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-sky-600" />
+                </div>
+                <MarkdownContent content={streamingDraft.text} className="mt-3" />
+              </article>
+            )}
+
             {streamingStage && (
               <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-medium text-slate-700">
                 <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-slate-900" />
@@ -427,6 +544,32 @@ export default function StudySessionPage() {
                     </span>
                   ))}
                 </div>
+                {sessionMetrics && sessionMetrics.llm_calls > 0 && (
+                  <div className="mt-3 rounded-lg border border-emerald-200/80 bg-white p-3 text-xs text-slate-700">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                      <span className="font-semibold text-slate-900">세션 관측성 요약</span>
+                      <span>
+                        호출 {sessionMetrics.llm_calls}회 · 총{" "}
+                        {sessionMetrics.total_tokens.toLocaleString()} tok ·{" "}
+                        {(sessionMetrics.total_latency_ms / 1000).toFixed(1)}s · 추정 $
+                        {sessionMetrics.estimated_usd.toFixed(4)}
+                      </span>
+                    </div>
+                    {sessionMetrics.by_stage.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-600">
+                        {sessionMetrics.by_stage.map((st) => (
+                          <span
+                            key={st.turn_type}
+                            className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5"
+                          >
+                            {st.turn_type}: {st.total_tokens} tok ·{" "}
+                            {(st.avg_latency_ms / 1000).toFixed(1)}s
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="mt-4">
                   <Link
                     href="/"

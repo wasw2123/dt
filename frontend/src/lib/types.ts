@@ -197,6 +197,7 @@ export interface SessionConceptSummary {
   domain: string;
   name: string;
   current_status: MasteryStatus;
+  code_evidence?: string;
 }
 
 export interface SessionState {
@@ -252,9 +253,80 @@ export interface WebIngestPayload {
   user_note?: string;
 }
 
+export interface ApiTokenSummary {
+  id: string;
+  name: string;
+  token_prefix: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  is_current: boolean;
+}
+
+export interface CreatedApiTokenResponse extends ApiTokenSummary {
+  api_token: string;
+}
+
+export interface TurnStageMetrics {
+  turn_type: string;
+  turn_count: number;
+  llm_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_latency_ms: number;
+  avg_latency_ms: number;
+  estimated_usd: number;
+}
+
+export interface ModelUsageMetrics {
+  model: string;
+  llm_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_latency_ms: number;
+  estimated_usd: number;
+}
+
+export interface SessionMetricsResponse {
+  session_id: string;
+  ingested_item_id: string;
+  status: string;
+  turn_count: number;
+  llm_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_latency_ms: number;
+  estimated_usd: number;
+  by_stage: TurnStageMetrics[];
+  by_model: ModelUsageMetrics[];
+}
+
+export interface UserUsageMetricsResponse {
+  window_days: number;
+  session_count: number;
+  completed_session_count: number;
+  turn_count: number;
+  llm_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_latency_ms: number;
+  estimated_usd: number;
+  by_model: ModelUsageMetrics[];
+}
+
 export type StreamStageEvent = {
   event: "stage";
   data: { stage: string; message: string };
+};
+
+export type StreamDeltaEvent = {
+  event: "delta";
+  data: { turn_type: string; concept_id: string; chunk: string };
 };
 
 export type StreamTurnEvent = {
@@ -274,11 +346,12 @@ export type StreamDoneEvent = {
 
 export type StreamErrorEvent = {
   event: "error";
-  data: { status_code: number; detail: string };
+  data: { status_code: number; detail: string; request_id?: string | null };
 };
 
 export type StudySSEEvent =
   | StreamStageEvent
+  | StreamDeltaEvent
   | StreamTurnEvent
   | StreamSessionEvent
   | StreamDoneEvent

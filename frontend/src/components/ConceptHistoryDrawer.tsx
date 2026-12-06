@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { DTClientError, getConceptHistory, isSafeHttpUrl } from "@/lib/api";
 import type { ConceptHistoryResponse } from "@/lib/types";
+import { MarkdownContent } from "./MarkdownContent";
 import { formatShortDate, StatusBadge } from "./StatusBadge";
 
 interface ConceptHistoryDrawerProps {
@@ -211,9 +212,7 @@ export function ConceptHistoryDrawer({ conceptId, onClose }: ConceptHistoryDrawe
                             </span>
                           </div>
                         </div>
-                        <p className="mt-2 whitespace-pre-wrap leading-5 text-slate-700">
-                          {turn.content}
-                        </p>
+                        <MarkdownContent content={turn.content} className="mt-2 text-xs leading-5" />
 
                         {turn.rubric_result?.missing_points &&
                           turn.rubric_result.missing_points.length > 0 && (

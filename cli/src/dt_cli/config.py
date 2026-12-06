@@ -1,5 +1,6 @@
 """CLI configuration loader (env vars + ~/.config/dt/config.toml) with URL validation."""
 
+import json
 import os
 import tomllib
 from pathlib import Path
@@ -95,3 +96,32 @@ def load_cli_config(
         )
     except ValueError as exc:
         raise CLIConfigError(str(exc)) from exc
+
+
+def save_cli_config(config: CLIConfig, *, config_path: Path | None = None) -> Path:
+    """Persist CLI configuration to TOML with strict owner-only 0600 permissions."""
+    target = config_path or DEFAULT_CONFIG_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
+
+    lines = [
+        f"api_url = {json.dumps(config.api_url)}",
+        f"timeout_seconds = {config.timeout_seconds}",
+    ]
+    if config.api_token and config.api_token.strip():
+        lines.insert(1, f"api_token = {json.dumps(config.api_token.strip())}")
+
+    content = "\n".join(lines) + "\n"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    finally:
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    return target

@@ -1,10 +1,106 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { QueueItemDetail } from "@/lib/types";
 
 interface DiffViewerProps {
   item: QueueItemDetail;
+  activeConceptName?: string | null;
+  activeCodeEvidence?: string | null;
+}
+
+interface ParsedDiffSection {
+  filePath: string;
+  lines: string[];
+  added: number;
+  removed: number;
+  truncated: boolean;
+}
+
+const DIFF_HEADER_RE = /^diff --git a\/(.+?) b\/(.+)$/;
+
+function normalizePath(raw: string): string {
+  let cleaned = raw.trim().replace(/^"|"$/g, "").replace(/\\/g, "/");
+  if (cleaned.startsWith("a/") || cleaned.startsWith("b/")) {
+    cleaned = cleaned.slice(2);
+  }
+  while (cleaned.startsWith("./")) {
+    cleaned = cleaned.slice(2);
+  }
+  return cleaned;
+}
+
+function splitDiffSections(sanitizedDiff: string): ParsedDiffSection[] {
+  if (!sanitizedDiff.trim()) {
+    return [];
+  }
+  const rawLines = sanitizedDiff.split("\n");
+  const sections: ParsedDiffSection[] = [];
+  let currentPath: string | null = null;
+  let currentLines: string[] = [];
+
+  function flushCurrent() {
+    if (currentPath === null) {
+      return;
+    }
+    let added = 0;
+    let removed = 0;
+    let truncated = false;
+    for (const ln of currentLines) {
+      if (ln.startsWith("# ... [dt: truncated ")) {
+        truncated = true;
+      } else if (ln.startsWith("+") && !ln.startsWith("+++")) {
+        added += 1;
+      } else if (ln.startsWith("-") && !ln.startsWith("---")) {
+        removed += 1;
+      }
+    }
+    sections.push({
+      filePath: currentPath,
+      lines: currentLines,
+      added,
+      removed,
+      truncated,
+    });
+  }
+
+  for (const line of rawLines) {
+    const match = DIFF_HEADER_RE.exec(line);
+    if (match) {
+      flushCurrent();
+      const aPath = match[1] ?? "";
+      const bPath = match[2] ?? "";
+      currentPath = normalizePath(bPath === "/dev/null" ? aPath : bPath);
+      currentLines = [line];
+    } else if (currentPath !== null) {
+      currentLines.push(line);
+    }
+  }
+  flushCurrent();
+  return sections;
+}
+
+function matchesEvidence(filePath: string, evidence: string | null | undefined): boolean {
+  if (!evidence || !evidence.trim()) {
+    return false;
+  }
+  const evLower = evidence.toLowerCase().replace(/\\/g, "/");
+  const pathLower = filePath.toLowerCase();
+  if (evLower.includes(pathLower)) {
+    return true;
+  }
+  const parts = pathLower.split("/");
+  const basename = parts[parts.length - 1] ?? "";
+  if (basename.length >= 4 && evLower.includes(basename)) {
+    return true;
+  }
+  if (parts.length >= 2) {
+    const tailTwo = parts.slice(-2).join("/");
+    if (evLower.includes(tailTwo)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function classifyDiffLine(line: string): string {
@@ -26,9 +122,73 @@ function classifyDiffLine(line: string): string {
   return "text-slate-300";
 }
 
-export function DiffViewer({ item }: DiffViewerProps) {
+export function DiffViewer({
+  item,
+  activeConceptName = null,
+  activeCodeEvidence = null,
+}: DiffViewerProps) {
   const [showContexts, setShowContexts] = useState(false);
-  const diffLines = item.sanitized_diff ? item.sanitized_diff.split("\n") : [];
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
+  const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const diffLines = useMemo(
+    () => (item.sanitized_diff ? item.sanitized_diff.split("\n") : []),
+    [item.sanitized_diff],
+  );
+  const sections = useMemo(
+    () => splitDiffSections(item.sanitized_diff || ""),
+    [item.sanitized_diff],
+  );
+
+  const orderedSections = useMemo(() => {
+    if (sections.length <= 1 || !activeCodeEvidence) {
+      return sections;
+    }
+    const matched = sections.filter((s) => matchesEvidence(s.filePath, activeCodeEvidence));
+    const others = sections.filter((s) => !matchesEvidence(s.filePath, activeCodeEvidence));
+    return matched.length > 0 ? [...matched, ...others] : sections;
+  }, [sections, activeCodeEvidence]);
+
+  useEffect(() => {
+    if (sections.length <= 2) {
+      setCollapsedFiles({});
+      return;
+    }
+    const hasMatch = sections.some((s) => matchesEvidence(s.filePath, activeCodeEvidence));
+    if (!hasMatch) {
+      setCollapsedFiles({});
+      return;
+    }
+    const nextState: Record<string, boolean> = {};
+    for (const sec of sections) {
+      nextState[sec.filePath] = !matchesEvidence(sec.filePath, activeCodeEvidence);
+    }
+    setCollapsedFiles(nextState);
+  }, [sections, activeCodeEvidence]);
+
+  function toggleFile(filePath: string) {
+    setCollapsedFiles((prev) => ({ ...prev, [filePath]: !prev[filePath] }));
+  }
+
+  function jumpToFile(filePath: string) {
+    setShowContexts(false);
+    setCollapsedFiles((prev) => ({ ...prev, [filePath]: false }));
+    setTimeout(() => {
+      sectionRefs.current[filePath]?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 30);
+  }
+
+  const allCollapsed =
+    orderedSections.length > 0 && orderedSections.every((sec) => Boolean(collapsedFiles[sec.filePath]));
+
+  function toggleAllFiles() {
+    const targetCollapsed = !allCollapsed;
+    const nextState: Record<string, boolean> = {};
+    for (const sec of orderedSections) {
+      nextState[sec.filePath] = targetCollapsed;
+    }
+    setCollapsedFiles(nextState);
+  }
 
   return (
     <section className="flex h-full flex-col rounded-xl border border-slate-200 bg-white shadow-2xs">
@@ -39,6 +199,7 @@ export function DiffViewer({ item }: DiffViewerProps) {
             <p className="mt-0.5 font-mono text-[11px] text-slate-500">
               {item.repo_name ?? item.source_type}
               {item.commit_sha ? ` · ${item.commit_sha.slice(0, 8)}` : ""}
+              {sections.length > 0 ? ` · 파일 ${sections.length}개` : ""}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
@@ -48,6 +209,15 @@ export function DiffViewer({ item }: DiffViewerProps) {
             <span className="rounded bg-emerald-50 px-2 py-0.5 text-emerald-800">
               마스킹 {item.masking_report.masked_secret_count}건
             </span>
+            {orderedSections.length > 1 && !showContexts && (
+              <button
+                type="button"
+                onClick={toggleAllFiles}
+                className="cursor-pointer rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-700 hover:bg-slate-50"
+              >
+                {allCollapsed ? "전체 펼치기" : "전체 접기"}
+              </button>
+            )}
             {item.file_contexts.length > 0 && (
               <button
                 type="button"
@@ -69,7 +239,8 @@ export function DiffViewer({ item }: DiffViewerProps) {
 
         {item.masking_report.excluded_files.length > 0 && (
           <p className="mt-1.5 text-[11px] text-slate-500">
-            제외 파일: <span className="font-mono">{item.masking_report.excluded_files.join(", ")}</span>
+            제외 파일:{" "}
+            <span className="font-mono">{item.masking_report.excluded_files.join(", ")}</span>
           </p>
         )}
 
@@ -79,9 +250,7 @@ export function DiffViewer({ item }: DiffViewerProps) {
             {item.masking_report.truncated_files && item.masking_report.truncated_files.length > 0 && (
               <>
                 {" · 부분 절단: "}
-                <span className="font-mono">
-                  {item.masking_report.truncated_files.join(", ")}
-                </span>
+                <span className="font-mono">{item.masking_report.truncated_files.join(", ")}</span>
               </>
             )}
             {item.masking_report.dropped_by_line_limit &&
@@ -95,11 +264,101 @@ export function DiffViewer({ item }: DiffViewerProps) {
               )}
           </p>
         )}
+
+        {orderedSections.length > 1 && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
+            {orderedSections.map((sec) => {
+              const isRelated = matchesEvidence(sec.filePath, activeCodeEvidence);
+              const shortName = sec.filePath.split("/").slice(-2).join("/");
+              return (
+                <button
+                  key={sec.filePath}
+                  type="button"
+                  onClick={() => jumpToFile(sec.filePath)}
+                  title={sec.filePath}
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] transition ${
+                    isRelated
+                      ? "border-sky-300 bg-sky-50 font-semibold text-sky-900 hover:bg-sky-100"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300"
+                  }`}
+                >
+                  {isRelated && <span className="text-sky-600">★</span>}
+                  <span className="max-w-40 truncate">{shortName}</span>
+                  <span className="text-emerald-700">+{sec.added}</span>
+                  {sec.removed > 0 && <span className="text-rose-700">-{sec.removed}</span>}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <div className="flex-1 overflow-auto bg-slate-950 p-3 font-mono text-xs leading-5">
         {!showContexts ? (
-          diffLines.length === 0 ? (
+          orderedSections.length > 0 ? (
+            <div className="space-y-3">
+              {orderedSections.map((sec) => {
+                const isRelated = matchesEvidence(sec.filePath, activeCodeEvidence);
+                const isCollapsed = Boolean(collapsedFiles[sec.filePath]);
+                return (
+                  <div
+                    key={sec.filePath}
+                    ref={(el) => {
+                      sectionRefs.current[sec.filePath] = el;
+                    }}
+                    className={`overflow-hidden rounded-lg border ${
+                      isRelated ? "border-sky-500/70" : "border-slate-800"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleFile(sec.filePath)}
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-[11px] ${
+                        isRelated
+                          ? "bg-sky-950/80 text-sky-100"
+                          : "bg-slate-900 text-slate-200 hover:bg-slate-800/90"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="text-slate-400">{isCollapsed ? "▸" : "▾"}</span>
+                        <span className="truncate font-semibold">{sec.filePath}</span>
+                        {isRelated && (
+                          <span
+                            className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                            title={activeConceptName ?? undefined}
+                          >
+                            현재 개념 연관
+                          </span>
+                        )}
+                        {sec.truncated && (
+                          <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            부분 절단
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 space-x-1.5 text-[10px]">
+                        <span className="text-emerald-300">+{sec.added}</span>
+                        <span className="text-rose-300">-{sec.removed}</span>
+                      </span>
+                    </button>
+
+                    {!isCollapsed && (
+                      <pre className="whitespace-pre-wrap break-all py-1">
+                        {sec.lines.map((line, idx) => (
+                          <div key={idx} className={`px-2 py-0.5 ${classifyDiffLine(line)}`}>
+                            <span className="mr-3 inline-block w-7 select-none text-right text-slate-500">
+                              {idx + 1}
+                            </span>
+                            <span>{line || " "}</span>
+                          </div>
+                        ))}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : diffLines.length === 0 ? (
             <p className="p-4 text-slate-400">표시할 diff 내용이 없습니다.</p>
           ) : (
             <pre className="whitespace-pre-wrap break-all">
