@@ -49,6 +49,7 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   all_concepts_mastered: "최근 pass 개념만 포함",
   no_learning_concept: "추출 개념 없음",
   empty_or_excluded_only: "제외 파일·빈 변경",
+  manual_skip: "수동 스킵",
 };
 
 export function formatSkipReason(reason: string): string {

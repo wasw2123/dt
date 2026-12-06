@@ -10,7 +10,14 @@ from rich.console import Console
 from rich.markup import escape
 
 from dt_cli.api_client import DTAPIClient, DTAPIError, MasteryStatus, SessionState
-from dt_cli.config import CLIConfig, CLIConfigError, load_cli_config
+from dt_cli.config import (
+    DEFAULT_API_URL,
+    DEFAULT_CONFIG_PATH,
+    CLIConfig,
+    CLIConfigError,
+    load_cli_config,
+    save_cli_config,
+)
 from dt_cli.git_collector import (
     CollectorError,
     EmptyDiffInfo,
@@ -24,7 +31,9 @@ from dt_cli.renderer import (
     render_mastery_status,
     render_queue_table,
     render_session_completion,
+    render_session_metrics,
     render_turn,
+    render_usage_metrics,
 )
 from dt_shared.sanitizer import mask_secrets_in_text
 from dt_shared.schemas import (
@@ -95,6 +104,31 @@ def _resolve_item_id(client: DTAPIClient, raw_item_id: str | None) -> uuid.UUID 
     raise DTAPIError(f"유효하지 않은 학습 항목 ID입니다: {cleaned}")
 
 
+def _collect_multiline_answer(ask: PromptFn, initial_line: str = "") -> str:
+    """Read multi-line terminal answer until closing `\"\"\"`, `/end`, or two blank lines."""
+    collected: list[str] = []
+    if initial_line:
+        collected.append(initial_line)
+    blank_streak = 0
+    while True:
+        try:
+            line = ask("... ")
+        except EOFError:
+            break
+        stripped = line.strip()
+        if stripped in ('"""', "/end"):
+            break
+        if not stripped:
+            blank_streak += 1
+            if blank_streak >= 2 and collected:
+                break
+            collected.append("")
+        else:
+            blank_streak = 0
+            collected.append(line)
+    return "\n".join(collected).strip()
+
+
 def run_study_loop(
     client: DTAPIClient,
     console: Console,
@@ -102,7 +136,7 @@ def run_study_loop(
     *,
     prompt_fn: PromptFn | None = None,
 ) -> SessionState:
-    """Execute interactive terminal study session supporting /reveal and clean Ctrl+C resume."""
+    """Execute interactive terminal study session supporting /reveal, /multi, /abandon, Ctrl+C."""
     ask = prompt_fn or _prompt_fn
     state = client.start_or_resume_session(ingested_item_id)
     concept_names = {c.concept_id: f"{c.name} ({c.slug})" for c in state.target_concepts}
@@ -121,7 +155,9 @@ def run_study_loop(
 
     while state.status == "active":
         try:
-            raw_input = ask("\n답변 입력 (/reveal: 해설 보기, /quit: 일시 중단) > ")
+            raw_input = ask(
+                "\n답변 입력 (/multi: 여러 줄, /reveal: 해설, /abandon: 포기, /quit: 중단) > "
+            )
         except (KeyboardInterrupt, EOFError):
             console.print(
                 f"\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. 아래 명령으로 재개하세요:\n"
@@ -132,7 +168,8 @@ def run_study_loop(
         cleaned = raw_input.strip()
         if not cleaned:
             console.print(
-                "[dim]답변을 입력하거나 /reveal(해설 보기), /quit(중단)을 입력하세요.[/dim]"
+                "[dim]답변을 입력하거나 /multi(여러 줄), /reveal(해설), "
+                "/abandon(포기), /quit(중단)을 입력하세요.[/dim]"
             )
             continue
 
@@ -143,6 +180,37 @@ def run_study_loop(
                 f"  dt study {ingested_item_id}[/yellow]"
             )
             return state
+
+        if lowered == "/abandon":
+            state = client.abandon_session(state.session_id)
+            console.print(
+                "[yellow][INFO] 학습 세션을 포기했습니다. "
+                "항목은 대기열(pending)로 복원되었습니다.[/yellow]"
+            )
+            return state
+
+        if lowered == "/multi" or cleaned.startswith('"""'):
+            initial = ""
+            if cleaned.startswith('"""'):
+                after = cleaned[3:]
+                if after.endswith('"""') and len(after) >= 3:
+                    cleaned = after[:-3].strip()
+                else:
+                    console.print(
+                        '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
+                        "빈 줄 2회를 입력하세요.[/dim]"
+                    )
+                    cleaned = _collect_multiline_answer(ask, initial_line=after.strip())
+            else:
+                console.print(
+                    '[dim]여러 줄 입력 모드: 종료하려면 """ 또는 /end, '
+                    "빈 줄 2회를 입력하세요.[/dim]"
+                )
+                cleaned = _collect_multiline_answer(ask, initial_line=initial)
+            if not cleaned:
+                console.print("[dim]입력이 비어 있어 제출을 취소했습니다.[/dim]")
+                continue
+            lowered = cleaned.lower()
 
         if lowered in ("/reveal", "reveal", "모름"):
             state = client.request_reveal(state.session_id)
@@ -430,6 +498,130 @@ def status_cmd(
         with _open_client(api_url, token) as client:
             overview = client.get_mastery(domain=domain, status_filter=status_filter)
             render_mastery_status(console, overview)
+    except (CLIConfigError, DTAPIError) as exc:
+        console.print(f"[red][ERROR] {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+
+
+@app.command("init")
+def init_cmd(
+    api_url: Annotated[
+        str | None,
+        typer.Option("--api-url", help="백엔드 API URL (기본: http://localhost:8000)"),
+    ] = None,
+    token: Annotated[
+        str | None,
+        typer.Option("--token", help="Personal API Token (dt_live_...)"),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", min=1.0, max=300.0, help="HTTP 타임아웃(초)"),
+    ] = 60.0,
+    config_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--config-path",
+            help="저장할 설정 파일 경로 (기본: ~/.config/dt/config.toml)",
+        ),
+    ] = None,
+    verify: Annotated[
+        bool,
+        typer.Option("--verify/--no-verify", help="저장 전 /api/v1/me 연결 및 토큰 검증"),
+    ] = True,
+) -> None:
+    """~/.config/dt/config.toml을 0600 권한으로 생성하고 API 토큰 연결을 검증합니다."""
+    console = _make_console()
+    resolved_url = api_url or typer.prompt("백엔드 API URL", default=DEFAULT_API_URL)
+    resolved_token = token or typer.prompt("Personal API Token (dt_live_...)", hide_input=True)
+
+    try:
+        cfg = CLIConfig(
+            api_url=resolved_url,
+            api_token=resolved_token.strip(),
+            timeout_seconds=timeout,
+        )
+        cfg.require_token()
+    except (ValueError, CLIConfigError) as exc:
+        console.print(f"[red][ERROR] {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+
+    if verify:
+        try:
+            with _client_factory(cfg) as client:
+                me = client.get_me()
+            console.print(
+                f"[green][OK] 인증 확인 완료: {escape(me.email or me.id)}[/green]"
+            )
+        except (CLIConfigError, DTAPIError) as exc:
+            console.print(f"[red][ERROR] 연결/토큰 검증 실패: {escape(str(exc))}[/red]")
+            raise typer.Exit(code=1) from None
+
+    saved = save_cli_config(cfg, config_path=config_path or DEFAULT_CONFIG_PATH)
+    console.print(f"[green][OK] 설정 저장 완료 (권한 0600): {escape(str(saved))}[/green]")
+
+
+@app.command("metrics")
+def metrics_cmd(
+    days: Annotated[
+        int,
+        typer.Option("--days", "-d", min=1, max=365, help="집계 기간(일)"),
+    ] = 30,
+    session_id: Annotated[
+        str | None,
+        typer.Option("--session", help="특정 세션 UUID의 단계별 지연·토큰 집계 조회"),
+    ] = None,
+    api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
+    token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+) -> None:
+    """본인 계정의 LLM 토큰·지연·추정 비용 집계 또는 특정 세션 지표를 출력합니다."""
+    console = _make_console()
+    try:
+        with _open_client(api_url, token) as client:
+            if session_id:
+                try:
+                    parsed_sid = uuid.UUID(session_id.strip())
+                except ValueError as exc:
+                    raise DTAPIError(f"유효하지 않은 세션 UUID입니다: {session_id}") from exc
+                s_metrics = client.get_session_metrics(parsed_sid)
+                render_session_metrics(console, s_metrics)
+            else:
+                usage = client.get_usage_metrics(days=days)
+                render_usage_metrics(console, usage)
+    except (CLIConfigError, DTAPIError) as exc:
+        console.print(f"[red][ERROR] {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+
+
+@app.command("skip")
+def skip_cmd(
+    item_id: Annotated[
+        str,
+        typer.Argument(help="스킵하거나 복원할 항목 UUID (또는 앞 4~8자리 접두사)"),
+    ],
+    restore: Annotated[
+        bool,
+        typer.Option("--restore", help="스킵된 항목을 다시 대기열(pending)로 복원"),
+    ] = False,
+    api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
+    token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+) -> None:
+    """대기열 항목을 수동 스킵하거나(--restore 시) 다시 대기열로 복원합니다."""
+    console = _make_console()
+    try:
+        with _open_client(api_url, token) as client:
+            resolved_id = _resolve_item_id(client, item_id)
+            if resolved_id is None:
+                raise DTAPIError("대상 학습 항목을 찾을 수 없습니다.")
+            if restore:
+                item = client.restore_queue_item(resolved_id)
+                console.print(
+                    f"[green][OK] 항목 {item.id}을(를) 대기열(pending)로 복원했습니다.[/green]"
+                )
+            else:
+                item = client.skip_queue_item(resolved_id)
+                console.print(
+                    f"[yellow][OK] 항목 {item.id}을(를) 수동 스킵했습니다.[/yellow]"
+                )
     except (CLIConfigError, DTAPIError) as exc:
         console.print(f"[red][ERROR] {escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from None

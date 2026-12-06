@@ -10,8 +10,10 @@ from rich.table import Table
 from dt_cli.api_client import (
     MasteryOverview,
     QueueListResponse,
+    SessionMetricsResponse,
     SessionState,
     StudyTurnItem,
+    UserUsageMetricsResponse,
 )
 from dt_shared.schemas import SERVER_MAX_DIFF_LINES, IngestResponse, MaskingReport
 
@@ -288,3 +290,66 @@ def render_mastery_status(console: Console, overview: MasteryOverview) -> None:
                 escape(note),
             )
         console.print(weak_table)
+
+
+def render_usage_metrics(console: Console, metrics: UserUsageMetricsResponse) -> None:
+    summary = (
+        f"기간: 최근 {metrics.window_days}일 | "
+        f"세션: 완료 {metrics.completed_session_count} / 전체 {metrics.session_count} | "
+        f"LLM 호출: {metrics.llm_calls}회\n"
+        f"토큰: 총 {metrics.total_tokens:,} "
+        f"(입력 {metrics.prompt_tokens:,} / 출력 {metrics.completion_tokens:,}) | "
+        f"누적 지연: {metrics.total_latency_ms / 1000:.1f}초 | "
+        f"추정 비용: ${metrics.estimated_usd:.4f}"
+    )
+    console.print(Panel(summary, title="LLM 사용량 · 관측성 요약", border_style="cyan"))
+
+    if metrics.by_model:
+        table = Table(title="모델별 사용량 집계")
+        table.add_column("모델", style="cyan")
+        table.add_column("호출", justify="right")
+        table.add_column("입력 토큰", justify="right")
+        table.add_column("출력 토큰", justify="right")
+        table.add_column("누적 지연(s)", justify="right")
+        table.add_column("추정 USD", justify="right", style="bold")
+        for m in metrics.by_model:
+            table.add_row(
+                escape(m.model),
+                str(m.llm_calls),
+                f"{m.prompt_tokens:,}",
+                f"{m.completion_tokens:,}",
+                f"{m.total_latency_ms / 1000:.1f}",
+                f"${m.estimated_usd:.4f}",
+            )
+        console.print(table)
+
+
+def render_session_metrics(console: Console, metrics: SessionMetricsResponse) -> None:
+    summary = (
+        f"세션 ID: {metrics.session_id} ({escape(metrics.status)}) | "
+        f"턴 수: {metrics.turn_count} | LLM 호출: {metrics.llm_calls}회\n"
+        f"토큰: 총 {metrics.total_tokens:,} "
+        f"(입력 {metrics.prompt_tokens:,} / 출력 {metrics.completion_tokens:,}) | "
+        f"누적 지연: {metrics.total_latency_ms / 1000:.1f}초 | "
+        f"추정 비용: ${metrics.estimated_usd:.4f}"
+    )
+    console.print(Panel(summary, title="세션 관측성 집계", border_style="cyan"))
+
+    if metrics.by_stage:
+        table = Table(title="단계별 지연 · 토큰 집계")
+        table.add_column("단계", style="cyan")
+        table.add_column("턴", justify="right")
+        table.add_column("호출", justify="right")
+        table.add_column("총 토큰", justify="right")
+        table.add_column("평균 지연(s)", justify="right")
+        table.add_column("추정 USD", justify="right", style="bold")
+        for st in metrics.by_stage:
+            table.add_row(
+                escape(st.turn_type),
+                str(st.turn_count),
+                str(st.llm_calls),
+                f"{st.total_tokens:,}",
+                f"{st.avg_latency_ms / 1000:.1f}",
+                f"${st.estimated_usd:.4f}",
+            )
+        console.print(table)

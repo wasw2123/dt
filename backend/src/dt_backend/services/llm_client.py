@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypedDict, TypeVar
 
@@ -17,6 +17,7 @@ from dt_backend.core.config import Settings
 logger = structlog.get_logger(__name__)
 
 ModelTier = Literal["light", "strong"]
+StreamDeltaCallback = Callable[[str], Awaitable[None]]
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -29,6 +30,10 @@ class _ResponseFormat(TypedDict):
     type: Literal["json_object"]
 
 
+class _StreamOptions(TypedDict):
+    include_usage: bool
+
+
 class _ChatCompletionPayload(TypedDict, total=False):
     model: str
     messages: list[_ChatMessage]
@@ -36,6 +41,8 @@ class _ChatCompletionPayload(TypedDict, total=False):
     max_tokens: int
     max_completion_tokens: int
     response_format: _ResponseFormat
+    stream: bool
+    stream_options: _StreamOptions
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,17 @@ class LLMClient(Protocol):
         max_tokens: int = 800,
         max_validation_retries: int = 2,
     ) -> tuple[T, LLMResponse]: ...
+
+    async def stream_complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        on_delta: StreamDeltaCallback | None = None,
+    ) -> LLMResponse: ...
 
 
 def strip_json_code_fence(text: str) -> str:
@@ -243,6 +261,205 @@ class OpenAICompatibleLLMClient:
             retried_truncation=False,
         )
         return resp
+
+    async def stream_complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        on_delta: StreamDeltaCallback | None = None,
+    ) -> LLMResponse:
+        """Stream token deltas via OpenAI SSE with safe fallback to non-streaming complete()."""
+        if not self._api_key:
+            raise LLMClientError("AI_API_KEY가 설정되어 있지 않습니다.")
+
+        model = self.resolve_model(tier)
+        resp = await self._stream_request_or_fallback(
+            tier=tier,
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_delta=on_delta,
+        )
+        if resp.finish_reason == "length":
+            if model in self._reasoning_compat_models:
+                bumped_tokens = min(max(int(max_tokens * 3), 4096), self._max_tokens_ceiling)
+            else:
+                bumped_tokens = min(int(max_tokens * 1.8), self._max_tokens_ceiling)
+            if bumped_tokens <= max_tokens:
+                raise LLMClientError(
+                    f"응답이 최대 토큰 상한({max_tokens})에 도달해 절단되었습니다.",
+                    truncated=True,
+                )
+            retry_resp = await self.complete(
+                system_prompt,
+                user_prompt,
+                tier=tier,
+                temperature=temperature,
+                max_tokens=bumped_tokens,
+                json_mode=False,
+            )
+            return LLMResponse(
+                content=retry_resp.content,
+                model=retry_resp.model,
+                finish_reason=retry_resp.finish_reason,
+                prompt_tokens=resp.prompt_tokens + retry_resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens + retry_resp.completion_tokens,
+                call_count=resp.call_count + retry_resp.call_count,
+                latency_ms=resp.latency_ms + retry_resp.latency_ms,
+            )
+        return resp
+
+    async def _stream_request_or_fallback(
+        self,
+        *,
+        tier: ModelTier,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_tokens: int,
+        on_delta: StreamDeltaCallback | None,
+    ) -> LLMResponse:
+        url = f"{self._base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        reasoning_compat = model in self._reasoning_compat_models
+        payload: _ChatCompletionPayload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if reasoning_compat:
+            payload["max_completion_tokens"] = max_tokens
+        else:
+            payload["temperature"] = temperature
+            payload["max_tokens"] = max_tokens
+
+        owns_client = self._http_client is None
+        client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
+        started = time.perf_counter()
+        emitted_any = False
+
+        try:
+            async with client.stream("POST", url, headers=headers, json=payload) as response:
+                if response.status_code != 200:
+                    body_bytes = await response.aread()
+                    body_text = body_bytes.decode("utf-8", errors="replace")[:400]
+                    if response.status_code in (400, 422, 502):
+                        logger.warning(
+                            "llm_stream_fallback_to_non_stream",
+                            model=model,
+                            status_code=response.status_code,
+                        )
+                        fallback_resp = await self.complete(
+                            system_prompt,
+                            user_prompt,
+                            tier=tier,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            json_mode=False,
+                        )
+                        if on_delta is not None and fallback_resp.content:
+                            await on_delta(fallback_resp.content)
+                        return fallback_resp
+                    raise LLMClientError(
+                        f"LLM 스트리밍 게이트웨이 오류 (HTTP {response.status_code}): {body_text}",
+                        status_code=response.status_code,
+                    )
+
+                parts: list[str] = []
+                resolved_model = model
+                finish_reason: str | None = None
+                prompt_tokens = 0
+                completion_tokens = 0
+
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_part = line.removeprefix("data:").strip()
+                    if data_part == "[DONE]":
+                        break
+                    try:
+                        chunk_obj = json.loads(data_part)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk_obj, dict):
+                        continue
+                    if isinstance(chunk_obj.get("model"), str):
+                        resolved_model = str(chunk_obj["model"])
+                    usage = chunk_obj.get("usage")
+                    if isinstance(usage, dict):
+                        prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens) or 0)
+                        completion_tokens = int(
+                            usage.get("completion_tokens", completion_tokens) or 0
+                        )
+                    choices = chunk_obj.get("choices")
+                    if isinstance(choices, list) and choices:
+                        first_choice = choices[0]
+                        if isinstance(first_choice, dict):
+                            if first_choice.get("finish_reason") is not None:
+                                finish_reason = str(first_choice["finish_reason"])
+                            delta = first_choice.get("delta")
+                            if isinstance(delta, dict):
+                                piece = delta.get("content")
+                                if isinstance(piece, str) and piece:
+                                    parts.append(piece)
+                                    emitted_any = True
+                                    if on_delta is not None:
+                                        await on_delta(piece)
+
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                stream_resp = LLMResponse(
+                    content="".join(parts),
+                    model=resolved_model,
+                    finish_reason=finish_reason or "stop",
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    call_count=1,
+                    latency_ms=elapsed_ms,
+                )
+                logger.info(
+                    "llm_call_completed",
+                    tier=tier,
+                    model=stream_resp.model,
+                    prompt_tokens=stream_resp.prompt_tokens,
+                    completion_tokens=stream_resp.completion_tokens,
+                    call_count=1,
+                    latency_ms=stream_resp.latency_ms,
+                    json_mode=False,
+                    retried_truncation=False,
+                    streamed=True,
+                )
+                return stream_resp
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            if not emitted_any:
+                fallback_resp = await self.complete(
+                    system_prompt,
+                    user_prompt,
+                    tier=tier,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    json_mode=False,
+                )
+                if on_delta is not None and fallback_resp.content:
+                    await on_delta(fallback_resp.content)
+                return fallback_resp
+            raise LLMClientError(
+                f"LLM 스트리밍 중 네트워크/타임아웃 오류: {exc.__class__.__name__}"
+            ) from exc
+        finally:
+            if owns_client:
+                await client.aclose()
 
     async def complete_structured(
         self,
@@ -527,6 +744,31 @@ class MockLLMClient:
                 last_error = str(exc)
                 current_prompt = f"{user_prompt}\n\n[Validation Error]\n{last_error}"
         raise LLMClientError(f"Mock structured validation failed: {last_error}")
+
+    async def stream_complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tier: ModelTier = "light",
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        on_delta: StreamDeltaCallback | None = None,
+    ) -> LLMResponse:
+        resp = await self.complete(
+            system_prompt,
+            user_prompt,
+            tier=tier,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=False,
+        )
+        if on_delta is not None and resp.content:
+            mid = max(1, len(resp.content) // 2)
+            for piece in (resp.content[:mid], resp.content[mid:]):
+                if piece:
+                    await on_delta(piece)
+        return resp
 
 
 def build_llm_client(settings: Settings) -> OpenAICompatibleLLMClient:

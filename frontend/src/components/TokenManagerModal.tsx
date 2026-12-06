@@ -1,0 +1,247 @@
+"use client";
+
+import { useEffect, useState, type FormEvent } from "react";
+import { createApiToken, DTClientError, listApiTokens, revokeApiToken } from "@/lib/api";
+import type { ApiTokenSummary } from "@/lib/types";
+import { formatShortDate } from "./StatusBadge";
+
+interface TokenManagerModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
+  const [tokens, setTokens] = useState<ApiTokenSummary[]>([]);
+  const [name, setName] = useState("");
+  const [expiresDays, setExpiresDays] = useState("");
+  const [newlyIssuedToken, setNewlyIssuedToken] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setNewlyIssuedToken(null);
+      setErrorMsg(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    listApiTokens()
+      .then((rows) => {
+        if (!cancelled) {
+          setTokens(rows);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMsg(
+            err instanceof DTClientError ? err.message : "토큰 목록을 불러오지 못했습니다.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  if (!open) {
+    return null;
+  }
+
+  async function handleCreate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const cleanedName = name.trim();
+    if (!cleanedName) {
+      return;
+    }
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      const parsedDays = expiresDays.trim() ? Number.parseInt(expiresDays.trim(), 10) : null;
+      const created = await createApiToken(
+        cleanedName,
+        parsedDays && Number.isFinite(parsedDays) ? parsedDays : null,
+      );
+      setNewlyIssuedToken(created.api_token);
+      setName("");
+      setExpiresDays("");
+      const refreshed = await listApiTokens();
+      setTokens(refreshed);
+    } catch (err) {
+      setErrorMsg(err instanceof DTClientError ? err.message : "토큰 발급에 실패했습니다.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleRevoke(tokenId: string) {
+    setErrorMsg(null);
+    try {
+      await revokeApiToken(tokenId);
+      const refreshed = await listApiTokens();
+      setTokens(refreshed);
+    } catch (err) {
+      setErrorMsg(err instanceof DTClientError ? err.message : "토큰 폐기에 실패했습니다.");
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Personal API Token 관리"
+    >
+      <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-slate-200 bg-white shadow-xl">
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">Personal API Token 관리</h2>
+            <p className="text-xs text-slate-500">
+              로컬 dt CLI 토큰 발급 및 활성/만료 세션 폐기를 관리합니다.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            닫기
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800"
+            >
+              {errorMsg}
+            </div>
+          )}
+
+          {newlyIssuedToken && (
+            <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3.5 text-xs text-emerald-950">
+              <p className="font-semibold">
+                새 Personal API Token이 발급되었습니다 (이 창을 닫으면 다시 확인할 수 없습니다).
+              </p>
+              <div className="mt-2 flex items-center gap-2">
+                <code className="flex-1 overflow-x-auto rounded border border-emerald-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900">
+                  {newlyIssuedToken}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void navigator.clipboard.writeText(newlyIssuedToken)}
+                  className="shrink-0 cursor-pointer rounded bg-emerald-800 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                >
+                  복사
+                </button>
+              </div>
+            </div>
+          )}
+
+          <form onSubmit={handleCreate} className="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 sm:grid-cols-12">
+            <div className="sm:col-span-6">
+              <label htmlFor="new-token-name" className="block text-xs font-medium text-slate-700">
+                새 토큰 이름
+              </label>
+              <input
+                id="new-token-name"
+                type="text"
+                required
+                maxLength={120}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="예: macbook-dt-cli"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label htmlFor="new-token-days" className="block text-xs font-medium text-slate-700">
+                만료 일수 (선택)
+              </label>
+              <input
+                id="new-token-days"
+                type="number"
+                min={1}
+                max={365}
+                value={expiresDays}
+                onChange={(e) => setExpiresDays(e.target.value)}
+                placeholder="무기한"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div className="flex items-end sm:col-span-3">
+              <button
+                type="submit"
+                disabled={submitting || !name.trim()}
+                className="w-full cursor-pointer rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {submitting ? "발급 중..." : "토큰 발급"}
+              </button>
+            </div>
+          </form>
+
+          <div>
+            <h3 className="text-xs font-semibold text-slate-700">발급된 토큰 목록 ({tokens.length}건)</h3>
+            {loading ? (
+              <p className="mt-2 text-xs text-slate-500">목록 불러오는 중...</p>
+            ) : tokens.length === 0 ? (
+              <p className="mt-2 text-xs text-slate-500">발급된 토큰이 없습니다.</p>
+            ) : (
+              <ul className="mt-2 space-y-2">
+                {tokens.map((tok) => {
+                  const isRevoked = tok.revoked_at !== null;
+                  return (
+                    <li
+                      key={tok.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-slate-900">{tok.name}</span>
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                            {tok.token_prefix}...
+                          </span>
+                          {tok.is_current && (
+                            <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">
+                              현재 세션
+                            </span>
+                          )}
+                          {isRevoked && (
+                            <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                              폐기됨
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 font-mono text-[11px] text-slate-500">
+                          생성 {formatShortDate(tok.created_at)} · 최근 사용{" "}
+                          {formatShortDate(tok.last_used_at)} · 만료{" "}
+                          {tok.expires_at ? formatShortDate(tok.expires_at) : "무기한"}
+                        </p>
+                      </div>
+                      {!isRevoked && !tok.is_current && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevoke(tok.id)}
+                          className="cursor-pointer rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100"
+                        >
+                          폐기
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

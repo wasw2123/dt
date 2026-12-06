@@ -291,36 +291,34 @@ async def get_concept_history(
     )
     feedback_count = sum(1 for t in turn_rows if t.turn_type == "grade_feedback")
 
-    # Fetch user's recent items and match concept_id in extracted_concepts JSONB
-    recent_items = list(
+    # Query matching commits directly in PostgreSQL via JSONB `@>` + GIN jsonb_path_ops index
+    matching_items = list(
         (
             await db.scalars(
                 select(IngestedItem)
-                .where(IngestedItem.user_id == user_id)
+                .where(
+                    IngestedItem.user_id == user_id,
+                    IngestedItem.extracted_concepts.contains([{"concept_id": str(concept_id)}]),
+                )
                 .order_by(IngestedItem.created_at.desc())
-                .limit(100)
+                .limit(15)
             )
         ).all()
     )
-    cid_str = str(concept_id)
-    related_commits: list[ConceptCommitHistoryItem] = []
-    for item in recent_items:
-        if any(str(e.get("concept_id")) == cid_str for e in (item.extracted_concepts or [])):
-            related_commits.append(
-                ConceptCommitHistoryItem(
-                    ingested_item_id=item.id,
-                    source_type=item.source_type,
-                    repo_name=item.repo_name,
-                    commit_sha=item.commit_sha,
-                    commit_message=item.commit_message,
-                    user_note=item.user_note,
-                    queue_status=item.queue_status,
-                    priority_score=item.priority_score,
-                    created_at=item.created_at,
-                )
-            )
-            if len(related_commits) >= 15:
-                break
+    related_commits = [
+        ConceptCommitHistoryItem(
+            ingested_item_id=item.id,
+            source_type=item.source_type,
+            repo_name=item.repo_name,
+            commit_sha=item.commit_sha,
+            commit_message=item.commit_message,
+            user_note=item.user_note,
+            queue_status=item.queue_status,
+            priority_score=item.priority_score,
+            created_at=item.created_at,
+        )
+        for item in matching_items
+    ]
 
     next_review = mastery.next_review_at if mastery else None
     concept_item = ConceptMasteryItem(

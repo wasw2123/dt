@@ -1,18 +1,23 @@
 /** Typed REST and SSE client with SameSite=Lax cookie compatibility and URL XSS guards. */
 
 import type {
+  ApiTokenSummary,
   AuthSessionResponse,
   ConceptHistoryResponse,
+  CreatedApiTokenResponse,
   CuratedSampleDiff,
   CurrentUser,
   IngestResponse,
   MasteryOverview,
   MasteryStatus,
   QueueItemDetail,
+  QueueItemSummary,
   QueueListResponse,
+  SessionMetricsResponse,
   SessionState,
   StudySSEEvent,
   StudyTurnItem,
+  UserUsageMetricsResponse,
   WebIngestPayload,
 } from "./types";
 
@@ -159,6 +164,52 @@ export async function getQueueItemDetail(itemId: string): Promise<QueueItemDetai
   return requestJson<QueueItemDetail>(`/api/v1/queue/${encodeURIComponent(itemId)}`);
 }
 
+export async function skipQueueItem(itemId: string): Promise<QueueItemSummary> {
+  return requestJson<QueueItemSummary>(`/api/v1/queue/${encodeURIComponent(itemId)}/skip`, {
+    method: "POST",
+  });
+}
+
+export async function restoreQueueItem(itemId: string): Promise<QueueItemSummary> {
+  return requestJson<QueueItemSummary>(`/api/v1/queue/${encodeURIComponent(itemId)}/restore`, {
+    method: "POST",
+  });
+}
+
+export async function listApiTokens(): Promise<ApiTokenSummary[]> {
+  return requestJson<ApiTokenSummary[]>("/api/v1/auth/tokens");
+}
+
+export async function createApiToken(
+  name: string,
+  expiresInDays?: number | null,
+): Promise<CreatedApiTokenResponse> {
+  return requestJson<CreatedApiTokenResponse>("/api/v1/auth/tokens", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      ...(expiresInDays ? { expires_in_days: expiresInDays } : {}),
+    }),
+  });
+}
+
+export async function revokeApiToken(tokenId: string): Promise<ApiTokenSummary> {
+  return requestJson<ApiTokenSummary>(`/api/v1/auth/tokens/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function getSessionMetrics(sessionId: string): Promise<SessionMetricsResponse> {
+  return requestJson<SessionMetricsResponse>(
+    `/api/v1/metrics/sessions/${encodeURIComponent(sessionId)}`,
+  );
+}
+
+export async function getUserUsageMetrics(days = 30): Promise<UserUsageMetricsResponse> {
+  const params = new URLSearchParams({ days: String(days) });
+  return requestJson<UserUsageMetricsResponse>(`/api/v1/metrics/usage?${params.toString()}`);
+}
+
 export async function getMasteryOverview(
   domain?: string,
   statusFilter?: MasteryStatus,
@@ -201,6 +252,12 @@ export async function getStudySession(sessionId: string): Promise<SessionState> 
   return requestJson<SessionState>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
 }
 
+export async function abandonStudySession(sessionId: string): Promise<SessionState> {
+  return requestJson<SessionState>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/abandon`, {
+    method: "POST",
+  });
+}
+
 function parseSseBlock(block: string): StudySSEEvent | null {
   let eventName = "";
   const dataLines: string[] = [];
@@ -221,6 +278,12 @@ function parseSseBlock(block: string): StudySSEEvent | null {
   const parsed: unknown = JSON.parse(dataLines.join("\n"));
   if (eventName === "stage") {
     return { event: "stage", data: parsed as { stage: string; message: string } };
+  }
+  if (eventName === "delta") {
+    return {
+      event: "delta",
+      data: parsed as { turn_type: string; concept_id: string; chunk: string },
+    };
   }
   if (eventName === "turn") {
     return { event: "turn", data: parsed as StudyTurnItem };

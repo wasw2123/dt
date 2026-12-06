@@ -731,3 +731,285 @@ def test_cli_code_collector_enforces_file_size_limit_and_caps_max_diff_chars(
     prepared = prepare_code_ingest(cwd=tmp_path, target_spec="wide.py", max_lines=2000)
     assert len(prepared.request.diff_or_code_text) <= MAX_DIFF_CHARS
     assert prepared.masking_report.truncated_lines is True
+
+
+def test_cli_init_metrics_skip_and_multiline_abandon_study(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_iso = datetime.now(UTC).isoformat()
+    item_id = uuid.UUID("11111111-2222-3333-4444-555555555555")
+    session_id = uuid.UUID("99999999-2222-3333-4444-555555555555")
+    concept_id = uuid.UUID("88888888-2222-3333-4444-555555555555")
+    actions_seen: list[tuple[str, str, object]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body: object = json.loads(request.content.decode("utf-8")) if request.content else None
+        actions_seen.append((request.method, request.url.path, body))
+
+        if request.url.path == "/api/v1/me":
+            return httpx.Response(
+                200,
+                json={"id": "u-1", "email": "owner@deep-teaching.local", "auth_provider": "local"},
+            )
+        if request.url.path == "/api/v1/metrics/usage":
+            return httpx.Response(
+                200,
+                json={
+                    "window_days": 14,
+                    "session_count": 3,
+                    "completed_session_count": 2,
+                    "turn_count": 12,
+                    "llm_calls": 9,
+                    "prompt_tokens": 5000,
+                    "completion_tokens": 1200,
+                    "total_tokens": 6200,
+                    "total_latency_ms": 8400,
+                    "estimated_usd": 0.0215,
+                    "by_model": [
+                        {
+                            "model": "gpt-5.5",
+                            "llm_calls": 5,
+                            "prompt_tokens": 3000,
+                            "completion_tokens": 800,
+                            "total_tokens": 3800,
+                            "total_latency_ms": 6000,
+                            "estimated_usd": 0.0155,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == f"/api/v1/metrics/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": str(session_id),
+                    "ingested_item_id": str(item_id),
+                    "status": "completed",
+                    "turn_count": 4,
+                    "llm_calls": 3,
+                    "prompt_tokens": 2000,
+                    "completion_tokens": 500,
+                    "total_tokens": 2500,
+                    "total_latency_ms": 3200,
+                    "estimated_usd": 0.0101,
+                    "by_stage": [
+                        {
+                            "turn_type": "grade_feedback",
+                            "turn_count": 1,
+                            "llm_calls": 1,
+                            "prompt_tokens": 1200,
+                            "completion_tokens": 300,
+                            "total_tokens": 1500,
+                            "total_latency_ms": 2100,
+                            "avg_latency_ms": 2100,
+                            "estimated_usd": 0.006,
+                        }
+                    ],
+                    "by_model": [],
+                },
+            )
+        if request.url.path == f"/api/v1/queue/{item_id}/skip":
+            return httpx.Response(
+                200,
+                json={
+                    "id": str(item_id),
+                    "source_type": "cli_commit",
+                    "queue_status": "skipped",
+                    "priority_score": 85,
+                    "skip_reason": "manual_skip",
+                    "extracted_concepts": [],
+                    "masking_report": {},
+                    "created_at": now_iso,
+                },
+            )
+        if request.url.path == f"/api/v1/queue/{item_id}/restore":
+            return httpx.Response(
+                200,
+                json={
+                    "id": str(item_id),
+                    "source_type": "cli_commit",
+                    "queue_status": "pending",
+                    "priority_score": 85,
+                    "skip_reason": None,
+                    "extracted_concepts": [],
+                    "masking_report": {},
+                    "created_at": now_iso,
+                },
+            )
+        if request.url.path == "/api/v1/sessions":
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": str(session_id),
+                    "ingested_item_id": str(item_id),
+                    "status": "active",
+                    "resumed": False,
+                    "current_concept_index": 0,
+                    "total_concepts": 1,
+                    "target_concepts": [
+                        {
+                            "concept_id": str(concept_id),
+                            "slug": "db-composite-index-column-order",
+                            "domain": "db-sql",
+                            "name": "복합 인덱스 컬럼 순서",
+                            "current_status": "unknown",
+                        }
+                    ],
+                    "current_question": "선행 컬럼 원칙을 설명하세요.",
+                    "new_turns": [
+                        {
+                            "id": str(uuid.uuid4()),
+                            "concept_id": str(concept_id),
+                            "turn_index": 0,
+                            "turn_type": "question",
+                            "drilldown_level": 0,
+                            "content": "선행 컬럼 원칙을 설명하세요.",
+                            "rubric_result": None,
+                            "citations": [],
+                            "token_usage": None,
+                            "created_at": now_iso,
+                        }
+                    ],
+                    "turns": [],
+                    "started_at": now_iso,
+                    "completed_at": None,
+                },
+            )
+        if request.url.path == f"/api/v1/sessions/{session_id}/answer":
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": str(session_id),
+                    "ingested_item_id": str(item_id),
+                    "status": "active",
+                    "resumed": False,
+                    "current_concept_index": 0,
+                    "total_concepts": 1,
+                    "target_concepts": [
+                        {
+                            "concept_id": str(concept_id),
+                            "slug": "db-composite-index-column-order",
+                            "domain": "db-sql",
+                            "name": "복합 인덱스 컬럼 순서",
+                            "current_status": "partial",
+                        }
+                    ],
+                    "current_question": "보완 질문입니다.",
+                    "new_turns": [],
+                    "turns": [],
+                    "started_at": now_iso,
+                    "completed_at": None,
+                },
+            )
+        if request.url.path == f"/api/v1/sessions/{session_id}/abandon":
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": str(session_id),
+                    "ingested_item_id": str(item_id),
+                    "status": "abandoned",
+                    "resumed": False,
+                    "current_concept_index": 0,
+                    "total_concepts": 1,
+                    "target_concepts": [],
+                    "current_question": None,
+                    "new_turns": [],
+                    "turns": [],
+                    "started_at": now_iso,
+                    "completed_at": now_iso,
+                },
+            )
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_handler)),
+    )
+
+    runner = CliRunner()
+    cfg_file = tmp_path / "config.toml"
+
+    # 1) dt init writes 0600 TOML and verifies /api/v1/me
+    res_init = runner.invoke(
+        cli_main.app,
+        [
+            "init",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_init_test_token_1234567890",
+            "--config-path",
+            str(cfg_file),
+        ],
+    )
+    assert res_init.exit_code == 0, res_init.output
+    assert cfg_file.is_file()
+    assert (cfg_file.stat().st_mode & 0o777) == 0o600
+    assert "owner@deep-teaching.local" in res_init.output
+
+    # 2) dt metrics (usage + per-session)
+    res_usage = runner.invoke(
+        cli_main.app,
+        ["metrics", "--days", "14", "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_usage.exit_code == 0, res_usage.output
+    assert "6,200" in res_usage.output
+    assert "gpt-5.5" in res_usage.output
+
+    res_sess_m = runner.invoke(
+        cli_main.app,
+        [
+            "metrics",
+            "--session",
+            str(session_id),
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_tok",
+        ],
+    )
+    assert res_sess_m.exit_code == 0, res_sess_m.output
+    assert "grade_feedback" in res_sess_m.output
+
+    # 3) dt skip & dt skip --restore
+    res_skip = runner.invoke(
+        cli_main.app,
+        ["skip", str(item_id), "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_skip.exit_code == 0, res_skip.output
+    res_restore = runner.invoke(
+        cli_main.app,
+        [
+            "skip",
+            str(item_id),
+            "--restore",
+            "--api-url",
+            "http://test",
+            "--token",
+            "dt_live_tok",
+        ],
+    )
+    assert res_restore.exit_code == 0, res_restore.output
+
+    # 4) dt study multiline (/multi ... /end) + /abandon
+    inputs = iter(
+        [
+            "/multi",
+            "첫째 줄: 등호 조건 선행",
+            "둘째 줄: 정렬 조건 후행",
+            "/end",
+            "/abandon",
+        ]
+    )
+    monkeypatch.setattr(cli_main, "_prompt_fn", lambda _msg: next(inputs))
+    res_study = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_study.exit_code == 0, res_study.output
+    answer_calls = [b for m, p, b in actions_seen if m == "POST" and p.endswith("/answer")]
+    assert len(answer_calls) == 1
+    assert answer_calls[0] == {"answer": "첫째 줄: 등호 조건 선행\n둘째 줄: 정렬 조건 후행"}
+    assert any(m == "POST" and p.endswith("/abandon") for m, p, _ in actions_seen)

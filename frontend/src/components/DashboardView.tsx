@@ -5,17 +5,22 @@ import { useCallback, useEffect, useState } from "react";
 import {
   DTClientError,
   getMasteryOverview,
+  getUserUsageMetrics,
   listQueue,
   logoutSession,
+  restoreQueueItem,
+  skipQueueItem,
 } from "@/lib/api";
 import type {
   CurrentUser,
   MasteryOverview,
   MasteryStatus,
   QueueListResponse,
+  UserUsageMetricsResponse,
 } from "@/lib/types";
 import { ConceptHistoryDrawer } from "./ConceptHistoryDrawer";
 import { formatShortDate, formatSkipReason, StatusBadge } from "./StatusBadge";
+import { TokenManagerModal } from "./TokenManagerModal";
 import { WebIngestModal } from "./WebIngestModal";
 
 interface DashboardViewProps {
@@ -29,10 +34,13 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
   const [completedQueue, setCompletedQueue] = useState<QueueListResponse | null>(null);
   const [skippedQueue, setSkippedQueue] = useState<QueueListResponse | null>(null);
   const [mastery, setMastery] = useState<MasteryOverview | null>(null);
+  const [usageMetrics, setUsageMetrics] = useState<UserUsageMetricsResponse | null>(null);
   const [domainFilter, setDomainFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<MasteryStatus | "all">("all");
   const [selectedConceptId, setSelectedConceptId] = useState<string | null>(null);
   const [ingestOpen, setIngestOpen] = useState(false);
+  const [tokensOpen, setTokensOpen] = useState(false);
+  const [mutatingItemId, setMutatingItemId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -40,13 +48,15 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [pendingRes, inProgRes, completedRes, skippedRes, masteryRes] = await Promise.all([
-        listQueue("pending", 30),
-        listQueue("in_progress", 20),
-        listQueue("completed", 15),
-        listQueue("skipped", 20),
-        getMasteryOverview(),
-      ]);
+      const [pendingRes, inProgRes, completedRes, skippedRes, masteryRes, usageRes] =
+        await Promise.all([
+          listQueue("pending", 30),
+          listQueue("in_progress", 20),
+          listQueue("completed", 15),
+          listQueue("skipped", 20),
+          getMasteryOverview(),
+          getUserUsageMetrics(30).catch(() => null),
+        ]);
 
       // Merge in_progress + pending sorted by priority_score DESC
       const mergedActive = [...inProgRes.items, ...pendingRes.items].sort(
@@ -61,6 +71,7 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
       setCompletedQueue(completedRes);
       setSkippedQueue(skippedRes);
       setMastery(masteryRes);
+      setUsageMetrics(usageRes);
     } catch (err) {
       setErrorMsg(
         err instanceof DTClientError
@@ -81,6 +92,32 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
       await logoutSession();
     } finally {
       onLoggedOut();
+    }
+  }
+
+  async function handleSkipItem(itemId: string) {
+    setMutatingItemId(itemId);
+    setErrorMsg(null);
+    try {
+      await skipQueueItem(itemId);
+      await loadDashboard();
+    } catch (err) {
+      setErrorMsg(err instanceof DTClientError ? err.message : "항목을 스킵하지 못했습니다.");
+    } finally {
+      setMutatingItemId(null);
+    }
+  }
+
+  async function handleRestoreItem(itemId: string) {
+    setMutatingItemId(itemId);
+    setErrorMsg(null);
+    try {
+      await restoreQueueItem(itemId);
+      await loadDashboard();
+    } catch (err) {
+      setErrorMsg(err instanceof DTClientError ? err.message : "항목을 복원하지 못했습니다.");
+    } finally {
+      setMutatingItemId(null);
     }
   }
 
@@ -131,6 +168,15 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
                 완료 샘플 미리보기
               </Link>
             )}
+            {!user.is_demo && (
+              <button
+                type="button"
+                onClick={() => setTokensOpen(true)}
+                className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                API 토큰 관리
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setIngestOpen(true)}
@@ -157,6 +203,43 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
           >
             {errorMsg}
           </div>
+        )}
+
+        {usageMetrics && (
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3 shadow-2xs">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+              <span className="font-semibold text-slate-900">
+                최근 {usageMetrics.window_days}일 LLM 사용량
+              </span>
+              <span className="font-mono">
+                세션 {usageMetrics.completed_session_count}/{usageMetrics.session_count}
+              </span>
+              <span className="font-mono">호출 {usageMetrics.llm_calls}회</span>
+              <span className="font-mono">
+                토큰 {usageMetrics.total_tokens.toLocaleString()} (in{" "}
+                {usageMetrics.prompt_tokens.toLocaleString()} / out{" "}
+                {usageMetrics.completion_tokens.toLocaleString()})
+              </span>
+              <span className="font-mono">
+                누적 지연 {(usageMetrics.total_latency_ms / 1000).toFixed(1)}s
+              </span>
+              <span className="rounded bg-slate-100 px-2 py-0.5 font-mono font-semibold text-slate-900">
+                추정 ${usageMetrics.estimated_usd.toFixed(4)}
+              </span>
+            </div>
+            {usageMetrics.by_model.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 font-mono text-[11px] text-slate-500">
+                {usageMetrics.by_model.map((m) => (
+                  <span
+                    key={m.model}
+                    className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5"
+                  >
+                    {m.model}: {m.llm_calls}회 · ${m.estimated_usd.toFixed(4)}
+                  </span>
+                ))}
+              </div>
+            )}
+          </section>
         )}
 
         {loading && !mastery ? (
@@ -283,22 +366,46 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
                           )}
                         </div>
 
-                        {item.queue_status !== "skipped" && (
-                          <Link
-                            href={`/study/${item.id}`}
-                            className={`shrink-0 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                              item.queue_status === "completed"
-                                ? "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                                : "bg-slate-900 text-white hover:bg-slate-800"
-                            }`}
-                          >
-                            {item.queue_status === "in_progress"
-                              ? "학습 재개"
-                              : item.queue_status === "completed"
-                                ? "결과 보기"
-                                : "학습 시작"}
-                          </Link>
-                        )}
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(item.queue_status === "pending" ||
+                            item.queue_status === "in_progress") && (
+                            <button
+                              type="button"
+                              disabled={mutatingItemId === item.id}
+                              onClick={() => void handleSkipItem(item.id)}
+                              className="cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              넘기기
+                            </button>
+                          )}
+                          {item.queue_status === "skipped" &&
+                            item.extracted_concepts.length > 0 && (
+                              <button
+                                type="button"
+                                disabled={mutatingItemId === item.id}
+                                onClick={() => void handleRestoreItem(item.id)}
+                                className="cursor-pointer rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800 transition hover:bg-sky-100 disabled:opacity-50"
+                              >
+                                대기열 복원
+                              </button>
+                            )}
+                          {item.queue_status !== "skipped" && (
+                            <Link
+                              href={`/study/${item.id}`}
+                              className={`shrink-0 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                                item.queue_status === "completed"
+                                  ? "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                                  : "bg-slate-900 text-white hover:bg-slate-800"
+                              }`}
+                            >
+                              {item.queue_status === "in_progress"
+                                ? "학습 재개"
+                                : item.queue_status === "completed"
+                                  ? "결과 보기"
+                                  : "학습 시작"}
+                            </Link>
+                          )}
+                        </div>
                       </div>
                     </article>
                   ))
@@ -534,6 +641,8 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
           void loadDashboard();
         }}
       />
+
+      <TokenManagerModal open={tokensOpen} onClose={() => setTokensOpen(false)} />
     </div>
   );
 }

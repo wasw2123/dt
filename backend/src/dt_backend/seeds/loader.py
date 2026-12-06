@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import getpass
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -12,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dt_backend.core.config import get_settings
 from dt_backend.core.database import build_engine, build_session_factory
-from dt_backend.core.security import generate_api_token
+from dt_backend.core.security import generate_api_token, hash_password
 from dt_backend.models import ApiToken, Concept, DocChunk, User, UserConceptMastery
 from dt_backend.seeds.chunker import load_and_validate_seed_files
 from dt_backend.services.embedding_client import EmbeddingClient, build_embedding_client
@@ -209,6 +211,30 @@ async def load_all_seeds(
     )
 
 
+async def set_owner_password(
+    db: AsyncSession,
+    *,
+    owner_email: str,
+    plain_password: str,
+) -> uuid.UUID:
+    """Set or update the Argon2id password hash for a local owner account."""
+    cleaned = plain_password.strip()
+    if len(cleaned) < 8:
+        raise ValueError("비밀번호는 최소 8자 이상이어야 합니다.")
+
+    owner = await db.scalar(
+        select(User).where(User.email == owner_email.strip(), User.is_demo.is_(False))
+    )
+    if owner is None:
+        owner = User(email=owner_email.strip(), auth_provider="local", is_demo=False)
+        db.add(owner)
+        await db.flush()
+
+    owner.password_hash = hash_password(cleaned)
+    await db.commit()
+    return owner.id
+
+
 async def _cli_main() -> None:
     parser = argparse.ArgumentParser(description="Load 5-domain seeds into PostgreSQL.")
     parser.add_argument("--owner-email", default=DEFAULT_OWNER_EMAIL)
@@ -217,7 +243,30 @@ async def _cli_main() -> None:
         action="store_true",
         help="Issue a fresh Personal API Token for local dt CLI.",
     )
+    parser.add_argument(
+        "--set-password",
+        action="store_true",
+        help="Prompt securely (or read via --password-stdin) to set owner's Argon2id password.",
+    )
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read owner password from stdin when combined with --set-password.",
+    )
     args = parser.parse_args()
+
+    new_password: str | None = None
+    if args.set_password:
+        if args.password_stdin:
+            new_password = sys.stdin.readline().rstrip("\r\n")
+        else:
+            pw1 = getpass.getpass("Owner password (min 8 chars): ")
+            pw2 = getpass.getpass("Confirm owner password: ")
+            if pw1 != pw2:
+                raise SystemExit("[ERROR] 비밀번호 확인이 일치하지 않습니다.")
+            new_password = pw1
+        if len(new_password.strip()) < 8:
+            raise SystemExit("[ERROR] 비밀번호는 최소 8자 이상이어야 합니다.")
 
     settings = get_settings()
     engine = build_engine(settings.database_url)
@@ -237,6 +286,13 @@ async def _cli_main() -> None:
                 f"doc_chunks={summary.doc_chunks_upserted}, "
                 f"mastery_seeded={summary.mastery_seeded}"
             )
+            if new_password is not None:
+                await set_owner_password(
+                    session,
+                    owner_email=args.owner_email,
+                    plain_password=new_password,
+                )
+                print(f"[OK] owner password updated for {args.owner_email}")
             if summary.issued_api_token:
                 print(f"[TOKEN] DT_API_TOKEN={summary.issued_api_token}")
     finally:
