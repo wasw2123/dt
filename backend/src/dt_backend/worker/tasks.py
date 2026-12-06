@@ -27,7 +27,8 @@ from dt_backend.services.github_webhook import (
 from dt_backend.services.ingest_service import IngestService
 from dt_backend.services.llm_client import LLMClient, LLMClientError, build_llm_client
 from dt_backend.worker.celery_app import celery_app
-from dt_shared.schemas import CommitIngestRequest
+from dt_shared.sanitizer import SanitizePolicy, sanitize_diff
+from dt_shared.schemas import DEFAULT_MAX_DIFF_LINES, MAX_DIFF_CHARS, CommitIngestRequest
 
 logger = structlog.get_logger(__name__)
 
@@ -91,12 +92,17 @@ async def ingest_webhook_commit_async(
         )
 
     diff_text = await fetcher.fetch_commit_diff(safe_repo, safe_sha)
+    # Strip excluded lockfiles & cap lines BEFORE CommitIngestRequest(max_length=200_000)
+    pre_sanitized, _ = sanitize_diff(
+        diff_text,
+        policy=SanitizePolicy(max_lines=DEFAULT_MAX_DIFF_LINES),
+    )
     req = CommitIngestRequest(
         repo_name=safe_repo,
         commit_sha=safe_sha,
         commit_message=commit_message[:2000] if commit_message else None,
         user_note=None,
-        diff_text=diff_text,
+        diff_text=pre_sanitized[:MAX_DIFF_CHARS],
         file_contexts=[],
     )
     ingest_res = await IngestService().ingest_commit(

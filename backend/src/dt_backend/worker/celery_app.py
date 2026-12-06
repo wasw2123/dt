@@ -4,10 +4,13 @@ from celery import Celery
 from celery.schedules import crontab
 
 from dt_backend.core.config import get_settings
+from dt_backend.core.logging import configure_logging
 
 
 def build_celery_app(broker_url: str | None = None) -> Celery:
-    resolved_url = broker_url or get_settings().redis_url
+    settings = get_settings()
+    configure_logging(log_format=settings.log_format, log_level=settings.log_level)
+    resolved_url = broker_url or settings.redis_url
     app = Celery(
         "dt_backend",
         broker=resolved_url,

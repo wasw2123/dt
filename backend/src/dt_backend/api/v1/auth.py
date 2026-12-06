@@ -18,7 +18,11 @@ from dt_backend.core.auth import (
 )
 from dt_backend.core.config import Settings
 from dt_backend.core.database import get_db_session
-from dt_backend.core.security import generate_api_token, hash_api_token, verify_password
+from dt_backend.core.security import (
+    generate_api_token,
+    hash_api_token,
+    verify_password_constant_time,
+)
 from dt_backend.models import ApiToken, User
 from dt_backend.services.demo_samples import provision_demo_workspace
 from dt_backend.services.rate_limiter import DemoRateLimiter, extract_client_ip
@@ -112,16 +116,28 @@ async def owner_password_login(
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> AuthSessionResponse:
-    """Authenticate local owner via Argon2id password and issue an HttpOnly session cookie."""
+    """Authenticate local owner via Argon2id password with brute-force IP rate limit."""
     settings: Settings = request.app.state.settings
+    limiter: DemoRateLimiter = request.app.state.rate_limiter
+    decision = await limiter.check_and_consume_auth_attempt(
+        client_ip=extract_client_ip(request),
+        limit=settings.auth_rate_limit_per_15m,
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="단시간 내 로그인 시도 한도를 초과했습니다. 잠시 후 다시 시도하세요.",
+            headers={"Retry-After": str(max(1, decision.retry_after_seconds))},
+        )
+
     user = await db.scalar(
         select(User).where(User.email == payload.email.strip(), User.is_demo.is_(False))
     )
-    if (
-        user is None
-        or not user.password_hash
-        or not verify_password(payload.password, user.password_hash)
-    ):
+    password_ok = verify_password_constant_time(
+        payload.password,
+        user.password_hash if user is not None else None,
+    )
+    if user is None or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="이메일 또는 비밀번호가 올바르지 않습니다.",
@@ -162,6 +178,18 @@ async def owner_token_login(
 ) -> AuthSessionResponse:
     """Exchange a valid Personal API Token (`dt_live_*`) for an HttpOnly web session cookie."""
     settings: Settings = request.app.state.settings
+    limiter: DemoRateLimiter = request.app.state.rate_limiter
+    decision = await limiter.check_and_consume_auth_attempt(
+        client_ip=extract_client_ip(request),
+        limit=settings.auth_rate_limit_per_15m,
+    )
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="단시간 내 로그인 시도 한도를 초과했습니다. 잠시 후 다시 시도하세요.",
+            headers={"Retry-After": str(max(1, decision.retry_after_seconds))},
+        )
+
     token_hash = hash_api_token(payload.api_token.strip())
     api_token = await db.scalar(
         select(ApiToken)

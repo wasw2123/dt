@@ -83,6 +83,14 @@ class DemoRateLimiter(Protocol):
         hourly_limit: int = 10,
     ) -> RateLimitDecision: ...
 
+    async def check_and_consume_auth_attempt(
+        self,
+        *,
+        client_ip: str,
+        limit: int = 15,
+        window_seconds: int = 900,
+    ) -> RateLimitDecision: ...
+
     async def close(self) -> None: ...
 
 
@@ -148,6 +156,26 @@ class RedisSlidingWindowRateLimiter:
         allowed = int(raw[0]) == 1
         return RateLimitDecision(
             allowed=allowed,
+            retry_after_seconds=int(raw[1]),
+            hourly_remaining=int(raw[2]),
+            daily_remaining=int(raw[2]),
+        )
+
+    async def check_and_consume_auth_attempt(
+        self,
+        *,
+        client_ip: str,
+        limit: int = 15,
+        window_seconds: int = 900,
+    ) -> RateLimitDecision:
+        now_ms = int(time.time() * 1000)
+        member = f"{now_ms}-{uuid.uuid4().hex[:12]}"
+        window_ms = max(1, window_seconds) * 1000
+        keys = [f"{self._prefix}:auth:ip:{client_ip}:{window_seconds}s"]
+        args: list[str | int] = [now_ms, member, 1, window_ms, limit]
+        raw = await self._redis.eval(_SLIDING_WINDOW_LUA, len(keys), *keys, *args)
+        return RateLimitDecision(
+            allowed=int(raw[0]) == 1,
             retry_after_seconds=int(raw[1]),
             hourly_remaining=int(raw[2]),
             daily_remaining=int(raw[2]),
