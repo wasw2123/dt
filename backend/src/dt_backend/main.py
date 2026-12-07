@@ -39,6 +39,7 @@ from dt_backend.services.llm_client import LLMClient, build_llm_client
 from dt_backend.services.rag_retriever import HybridRagRetriever
 from dt_backend.services.rate_limiter import (
     DemoRateLimiter,
+    QuotaPeekableRateLimiter,
     RedisSlidingWindowRateLimiter,
     extract_client_ip,
 )
@@ -281,10 +282,8 @@ def create_app(
         if current_user.is_demo:
             hourly_limit = resolved_settings.demo_rate_limit_per_hour
             daily_limit = resolved_settings.demo_rate_limit_per_day
-            hourly_rem = hourly_limit
-            daily_rem = daily_limit
             limiter = getattr(request.app.state, "rate_limiter", None)
-            if isinstance(limiter, RedisSlidingWindowRateLimiter):
+            if isinstance(limiter, QuotaPeekableRateLimiter):
                 try:
                     peek = await limiter.peek_llm_quota(
                         user_id=current_user.id,
@@ -292,16 +291,22 @@ def create_app(
                         hourly_limit=hourly_limit,
                         daily_limit=daily_limit,
                     )
-                    hourly_rem = peek.hourly_remaining
-                    daily_rem = peek.daily_remaining
+                    demo_quota = DemoQuotaInfo(
+                        hourly_limit=hourly_limit,
+                        hourly_remaining=peek.hourly_remaining,
+                        daily_limit=daily_limit,
+                        daily_remaining=peek.daily_remaining,
+                    )
                 except Exception:
                     logger.warning("demo_quota_peek_failed")
-            demo_quota = DemoQuotaInfo(
-                hourly_limit=hourly_limit,
-                hourly_remaining=hourly_rem,
-                daily_limit=daily_limit,
-                daily_remaining=daily_rem,
-            )
+                    demo_quota = None
+            else:
+                demo_quota = DemoQuotaInfo(
+                    hourly_limit=hourly_limit,
+                    hourly_remaining=hourly_limit,
+                    daily_limit=daily_limit,
+                    daily_remaining=daily_limit,
+                )
 
         return CurrentUserResponse(
             id=str(current_user.id),

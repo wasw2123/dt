@@ -15,10 +15,10 @@ from rich.markup import escape
 from dt_cli.api_client import DTAPIClient, DTAPIError, MasteryStatus, SessionState
 from dt_cli.config import (
     DEFAULT_API_URL,
-    DEFAULT_CONFIG_PATH,
     CLIConfig,
     CLIConfigError,
     load_cli_config,
+    resolve_config_path,
     save_cli_config,
 )
 from dt_cli.git_collector import (
@@ -202,14 +202,28 @@ def run_study_loop(
             return state
 
         if lowered == "/diff":
-            with _wait_status(console, "변경 코드(diff) 불러오는 중..."):
-                detail = client.get_queue_item_detail(ingested_item_id)
-            render_diff_preview(console, detail)
+            try:
+                with _wait_status(console, "변경 코드(diff) 불러오는 중..."):
+                    detail = client.get_queue_item_detail(ingested_item_id)
+                render_diff_preview(console, detail)
+            except DTAPIError as exc:
+                console.print(
+                    f"[red][ERROR] 변경 코드(diff)를 불러오지 못했습니다: {escape(str(exc))}[/red]"
+                )
+            except KeyboardInterrupt:
+                console.print("\n[dim]변경 코드(diff) 조회를 취소했습니다.[/dim]")
             continue
 
         if lowered == "/abandon":
-            with _wait_status(console, "세션 중단 처리 중..."):
-                state = client.abandon_session(state.session_id)
+            try:
+                with _wait_status(console, "세션 중단 처리 중..."):
+                    state = client.abandon_session(state.session_id)
+            except KeyboardInterrupt:
+                console.print(
+                    "\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. "
+                    f"아래 명령으로 재개하세요:\n  dt study {ingested_item_id}[/yellow]"
+                )
+                return state
             console.print(
                 "[yellow][INFO] 학습 세션을 포기했습니다. "
                 "항목은 대기열(pending)로 복원되었습니다.[/yellow]"
@@ -228,15 +242,39 @@ def run_study_loop(
                     f"[yellow][INFO] 질문 내 민감정보 패턴 {masked_q}건을 "
                     "로컬에서 마스킹했습니다.[/yellow]"
                 )
-            with _wait_status(console, "자유 질문(/ask) 답변 생성 중 (채점 미반영)..."):
-                state = client.ask_followup(state.session_id, sanitized_q)
+            try:
+                with _wait_status(console, "자유 질문(/ask) 답변 생성 중 (채점 미반영)..."):
+                    state = client.ask_followup(state.session_id, sanitized_q)
+            except DTAPIError as exc:
+                console.print(
+                    f"[red][ERROR] 자유 질문 처리 중 오류가 발생했습니다: {escape(str(exc))}[/red]"
+                )
+                continue
+            except KeyboardInterrupt:
+                console.print(
+                    "\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. "
+                    f"아래 명령으로 재개하세요:\n  dt study {ingested_item_id}[/yellow]"
+                )
+                return state
             for turn in state.new_turns:
                 render_turn(console, turn, concept_names)
             continue
 
         if lowered == "/tradeoff":
-            with _wait_status(console, "실무 트레이드오프·운영 한계 보충 생성 중..."):
-                state = client.request_tradeoff(state.session_id)
+            try:
+                with _wait_status(console, "실무 트레이드오프·운영 한계 보충 생성 중..."):
+                    state = client.request_tradeoff(state.session_id)
+            except DTAPIError as exc:
+                console.print(
+                    f"[red][ERROR] 트레이드오프 보충 조회에 실패했습니다: {escape(str(exc))}[/red]"
+                )
+                continue
+            except KeyboardInterrupt:
+                console.print(
+                    "\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. "
+                    f"아래 명령으로 재개하세요:\n  dt study {ingested_item_id}[/yellow]"
+                )
+                return state
             if state.new_turns:
                 for turn in state.new_turns:
                     render_turn(console, turn, concept_names)
@@ -276,19 +314,26 @@ def run_study_loop(
                 continue
             lowered = cleaned.lower()
 
-        if lowered in ("/reveal", "reveal", "모름"):
-            with _wait_status(console, "심화 해설 및 보완 질문 생성 중..."):
-                state = client.request_reveal(state.session_id)
-        else:
-            # 1st-layer local secret masking on user answer before leaving local machine
-            sanitized_answer, masked_cnt = mask_secrets_in_text(cleaned)
-            if masked_cnt > 0:
-                console.print(
-                    f"[yellow][INFO] 답변 내 민감정보 패턴 {masked_cnt}건을 "
-                    "로컬에서 마스킹했습니다.[/yellow]"
-                )
-            with _wait_status(console, "루브릭 채점 및 피드백 생성 중..."):
-                state = client.submit_answer(state.session_id, sanitized_answer)
+        try:
+            if lowered in ("/reveal", "reveal", "모름"):
+                with _wait_status(console, "심화 해설 및 보완 질문 생성 중..."):
+                    state = client.request_reveal(state.session_id)
+            else:
+                # 1st-layer local secret masking on user answer before leaving local machine
+                sanitized_answer, masked_cnt = mask_secrets_in_text(cleaned)
+                if masked_cnt > 0:
+                    console.print(
+                        f"[yellow][INFO] 답변 내 민감정보 패턴 {masked_cnt}건을 "
+                        "로컬에서 마스킹했습니다.[/yellow]"
+                    )
+                with _wait_status(console, "루브릭 채점 및 피드백 생성 중..."):
+                    state = client.submit_answer(state.session_id, sanitized_answer)
+        except KeyboardInterrupt:
+            console.print(
+                f"\n[yellow][INFO] 세션이 체크포인트에 저장되었습니다. 아래 명령으로 재개하세요:\n"
+                f"  dt study {ingested_item_id}[/yellow]"
+            )
+            return state
 
         for turn in state.new_turns:
             render_turn(console, turn, concept_names)
@@ -648,7 +693,8 @@ def init_cmd(
             console.print(f"[red][ERROR] 연결/토큰 검증 실패: {escape(str(exc))}[/red]")
             raise typer.Exit(code=1) from None
 
-    saved = save_cli_config(cfg, config_path=config_path or DEFAULT_CONFIG_PATH)
+    target_config_path, _ = resolve_config_path(config_path)
+    saved = save_cli_config(cfg, config_path=target_config_path)
     console.print(f"[green][OK] 설정 저장 완료 (권한 0600): {escape(str(saved))}[/green]")
 
 

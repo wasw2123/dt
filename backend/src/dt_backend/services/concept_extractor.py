@@ -420,7 +420,10 @@ class ConceptExtractorService:
             return None
 
         # Borderline band [0.60, 0.80): ask light LLM to disambiguate among top-3 candidates
-        candidates_by_slug = {c.slug: c for c, _ in rows}
+        # Preserve highest-similarity concept when a global seed and private slug collide
+        candidates_by_slug: dict[str, Concept] = {}
+        for c, _ in rows:
+            candidates_by_slug.setdefault(c.slug, c)
         options_text = "\n".join(
             f"- {c.slug} ({c.domain}): {c.name} — {c.summary} (유사도 {1.0 - float(d):.3f})"
             for c, d in rows

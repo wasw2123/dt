@@ -26,9 +26,10 @@ import { WebIngestModal } from "./WebIngestModal";
 interface DashboardViewProps {
   user: CurrentUser;
   onLoggedOut: () => void;
+  onRefreshUser?: () => void;
 }
 
-export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
+export function DashboardView({ user, onLoggedOut, onRefreshUser }: DashboardViewProps) {
   const [queueTab, setQueueTab] = useState<"active" | "completed" | "skipped">("active");
   const [activeQueue, setActiveQueue] = useState<QueueListResponse | null>(null);
   const [completedQueue, setCompletedQueue] = useState<QueueListResponse | null>(null);
@@ -139,6 +140,16 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
   });
 
   const previewCompletedItem = completedQueue?.items[0] ?? null;
+
+  const handleCloseDrawer = useCallback(() => setSelectedConceptId(null), []);
+  const handleCloseIngest = useCallback(() => setIngestOpen(false), []);
+  const handleCloseTokens = useCallback(() => setTokensOpen(false), []);
+  const handleIngested = useCallback(() => {
+    void loadDashboard();
+    if (user.is_demo) {
+      onRefreshUser?.();
+    }
+  }, [loadDashboard, onRefreshUser, user.is_demo]);
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -545,7 +556,17 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                     {mastery.domains.map((dom) => {
                       const active = domainFilter === dom.domain;
-                      return (
+                      const handleCloseDrawer = useCallback(() => setSelectedConceptId(null), []);
+  const handleCloseIngest = useCallback(() => setIngestOpen(false), []);
+  const handleCloseTokens = useCallback(() => setTokensOpen(false), []);
+  const handleIngested = useCallback(() => {
+    void loadDashboard();
+    if (user.is_demo) {
+      onRefreshUser?.();
+    }
+  }, [loadDashboard, onRefreshUser, user.is_demo]);
+
+  return (
                         <button
                           key={dom.domain}
                           type="button"
@@ -656,18 +677,16 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
 
       <ConceptHistoryDrawer
         conceptId={selectedConceptId}
-        onClose={() => setSelectedConceptId(null)}
+        onClose={handleCloseDrawer}
       />
 
       <WebIngestModal
         open={ingestOpen}
-        onClose={() => setIngestOpen(false)}
-        onIngested={() => {
-          void loadDashboard();
-        }}
+        onClose={handleCloseIngest}
+        onIngested={handleIngested}
       />
 
-      <TokenManagerModal open={tokensOpen} onClose={() => setTokensOpen(false)} />
+      <TokenManagerModal open={tokensOpen} onClose={handleCloseTokens} />
     </div>
   );
 }

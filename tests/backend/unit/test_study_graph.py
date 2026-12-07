@@ -556,7 +556,7 @@ async def test_criteria_parser_hardening_nonce_drift_inline_collision_and_blank_
 
 
 def test_strip_inline_chunk_uuids_removes_doc_ids_but_preserves_other_uuids() -> None:
-    from dt_backend.graph.nodes import strip_inline_chunk_uuids
+    from dt_backend.graph.nodes import InlineChunkUUIDStreamFilter, strip_inline_chunk_uuids
 
     doc_a = SAMPLE_DOC
     doc_b: CitationDocDict = {
@@ -567,10 +567,80 @@ def test_strip_inline_chunk_uuids_removes_doc_ids_but_preserves_other_uuids() ->
     raw = (
         f"동기 호출은 이벤트 루프를 막습니다 [{doc_a['chunk_id']}]. "
         f"커넥션 풀을 재사용하세요 (chunk_id: {doc_a['chunk_id']}, {doc_b['chunk_id']}). "
-        f"예시 코드의 uuid.UUID('{unrelated_uuid}')는 유지되어야 합니다."
+        f"예시 코드의 uuid.UUID('{unrelated_uuid}')는 유지되어야 합니다.\n"
+        "```python\n"
+        "stmt = (\n"
+        "    select(User)\n"
+        "    .where(User.id == uid)\n"
+        ")\n"
+        f"# code comment [{doc_a['chunk_id']}] and git add . && cd .. && cat .env\n"
+        "const ok = !flag ? a : b;\n"
+        "```\n"
+        "본문 셸 명령 git add . 및 조건 !flag ? a : b 도 그대로 보존됩니다."
     )
     cleaned = strip_inline_chunk_uuids(raw, [doc_a, doc_b])
-    assert doc_a["chunk_id"] not in cleaned
+    assert f"막습니다 [{doc_a['chunk_id']}]" not in cleaned
     assert doc_b["chunk_id"] not in cleaned
-    assert " ." not in cleaned
+    assert "막습니다." in cleaned
+    assert "재사용하세요." in cleaned
     assert unrelated_uuid in cleaned
+    # C3 regression: indentation, dot commands, ternary/negation, and fenced code must stay intact
+    assert "    .where(User.id == uid)" in cleaned
+    assert "git add . && cd .. && cat .env" in cleaned
+    assert "const ok = !flag ? a : b;" in cleaned
+    assert "본문 셸 명령 git add . 및 조건 !flag ? a : b 도 그대로 보존됩니다." in cleaned
+    assert f"# code comment [{doc_a['chunk_id']}]" in cleaned
+
+    # H4 regression: streaming UUID filter removes chunked citation without corrupting prose
+    stream_filter = InlineChunkUUIDStreamFilter([doc_a])
+    streamed_text = f"이벤트 루프가 차단됩니다 [{doc_a['chunk_id']}]. 다음 문장입니다."
+    emitted_parts = [
+        stream_filter.feed(streamed_text[i : i + 5]) for i in range(0, len(streamed_text), 5)
+    ]
+    emitted_parts.append(stream_filter.flush())
+    streamed_out = "".join(emitted_parts)
+    assert doc_a["chunk_id"] not in streamed_out
+    assert "이벤트 루프가 차단됩니다." in streamed_out
+    assert "다음 문장입니다." in streamed_out
+
+
+async def test_grade_and_question_nodes_strip_inline_chunk_uuids() -> None:
+    """H4 regression: grade_answer feedback_summary and generate_question strip inline chunk IDs."""
+    cid = SAMPLE_DOC["chunk_id"]
+
+    def responder(sys_p: str, _usr_p: str, _tier: str) -> str:
+        if "출제자" in sys_p:
+            return f"왜 비동기 루프가 막히나요 [{cid}]?\n<<<CRITERIA>>>\n- 이벤트 루프 차단 이유"
+        if "채점관" in sys_p:
+            return json.dumps(
+                {
+                    "grade": "pass",
+                    "matched_points": ["이벤트 루프 차단 원리"],
+                    "missing_points": [],
+                    "misconceptions": [],
+                    "feedback_summary": f"정확합니다 [{cid}]. git add . 도 유지됩니다.",
+                    "cited_chunk_ids": [cid],
+                }
+            )
+        return "요약"
+
+    graph = compile_study_graph(
+        llm=MockLLMClient(responder=responder),
+        doc_fetcher=_static_doc_fetcher,
+        checkpointer=MemorySaver(),
+    )
+    cfg = {"configurable": {"thread_id": "t-h4-uuid-strip"}}
+    concept = _make_target("fastapi-async-def-sync-blocking", "partial")
+    first = await graph.ainvoke(_make_initial_state([concept]), config=cfg)
+    assert cid not in (first["current_question"] or "")
+    assert "왜 비동기 루프가 막히나요?" in (first["current_question"] or "")
+
+    second = await graph.ainvoke(
+        Command(resume={"action": "answer", "answer": "단일 스레드 이벤트 루프가 블로킹됩니다."}),
+        config=cfg,
+    )
+    grade_turns = [t for t in second["pending_turns"] if t["turn_type"] == "grade_feedback"]
+    assert len(grade_turns) == 1
+    assert cid not in grade_turns[0]["content"]
+    assert "정확합니다. git add . 도 유지됩니다." in grade_turns[0]["content"]
+    assert cid not in str(grade_turns[0]["rubric_result"]["feedback_summary"])

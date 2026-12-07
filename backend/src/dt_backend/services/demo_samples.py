@@ -233,13 +233,22 @@ async def provision_demo_workspace(
         c = concepts.get(slug)
         if c is None:
             continue
+        verified_ts = (
+            now - timedelta(days=5)
+            if m_status == "pass"
+            else (
+                now - timedelta(minutes=10)
+                if slug == "db-composite-index-column-order"
+                else None
+            )
+        )
         db.add(
             UserConceptMastery(
                 user_id=demo_user.id,
                 concept_id=c.id,
                 status=m_status,
                 pass_streak=streak,
-                last_verified_at=now - timedelta(days=5) if m_status == "pass" else None,
+                last_verified_at=verified_ts,
                 next_review_at=now + timedelta(days=review_offset_days),
                 regression_flagged=reg_flag,
                 last_note=note,

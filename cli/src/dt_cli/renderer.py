@@ -1,10 +1,12 @@
-"""Rich terminal rendering helpers for dt CLI (all untrusted strings markup-escaped)."""
+"""Rich terminal rendering helpers for dt CLI (ANSI/OSC-stripped and markup-escaped)."""
 
+import re
 import uuid
+from pathlib import PurePosixPath
 
 from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
-from rich.markup import escape
+from rich.markup import escape as _rich_escape
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
@@ -20,6 +22,63 @@ from dt_cli.api_client import (
     UserUsageMetricsResponse,
 )
 from dt_shared.schemas import SERVER_MAX_DIFF_LINES, IngestResponse, MaskingReport
+
+# Strip ANSI/VT100/xterm CSI, OSC (including OSC 52 clipboard), DCS/SOS/PM/APC,
+# 2-byte ESC sequences, and C0/C1 control characters except \n and \t.
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x9d[^\x07\x9c]*\x9c"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"
+    r"|\x1b[@-Z\\-_]"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+)
+
+_LEXER_BY_SUFFIX: dict[str, str] = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "jsx",
+    ".sql": "sql",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".sh": "bash",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".json": "json",
+    ".toml": "toml",
+    ".md": "markdown",
+}
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Remove ANSI/OSC escape sequences and unsafe control chars from untrusted output."""
+    if not text:
+        return ""
+    return _TERMINAL_ESCAPE_RE.sub("", text)
+
+
+def escape(text: str) -> str:
+    """Strip unsafe terminal control sequences and escape Rich markup brackets."""
+    return _rich_escape(sanitize_terminal_text(text))
+
+
+def _infer_diff_lexer(raw_text: str, commit_message: str | None) -> str:
+    if re.search(r"^diff --git a/.+ b/.+$", raw_text, re.MULTILINE):
+        return "diff"
+    if commit_message:
+        candidate = commit_message.strip().splitlines()[0].split(":", 1)[0].strip()
+        p = PurePosixPath(candidate.replace("\\", "/"))
+        if p.name.lower() == "dockerfile":
+            return "dockerfile"
+        lexer = _LEXER_BY_SUFFIX.get(p.suffix.lower())
+        if lexer:
+            return lexer
+    return "text"
 
 _STATUS_SYMBOLS: dict[str, str] = {
     "pass": "[green]○ pass[/green]",
@@ -163,19 +222,21 @@ def _render_string_list(items: object) -> list[str]:
 
 def render_diff_preview(console: Console, item: QueueItemDetail, *, max_lines: int = 80) -> None:
     """Render masked diff or code snippet inside a Rich panel for `/diff` during `dt study`."""
-    raw = (item.sanitized_diff or "").strip()
-    if not raw:
+    raw = sanitize_terminal_text(item.sanitized_diff or "").strip("\r\n")
+    if not raw.strip():
         console.print("[dim]표시할 변경 코드(diff)가 없습니다.[/dim]")
         return
 
     all_lines = raw.splitlines()
     clipped = all_lines[:max_lines]
-    lexer = "diff" if "diff --git " in raw else "python"
-    header_bits = [item.repo_name or item.source_type]
+    lexer = _infer_diff_lexer(raw, item.commit_message)
+    header_bits = [sanitize_terminal_text(item.repo_name or item.source_type)]
     if item.commit_sha:
-        header_bits.append(item.commit_sha[:8])
+        header_bits.append(sanitize_terminal_text(item.commit_sha[:8]))
     if item.commit_message:
-        header_bits.append(item.commit_message[:60])
+        single_line_msg = re.sub(r"\s+", " ", sanitize_terminal_text(item.commit_message)).strip()
+        if single_line_msg:
+            header_bits.append(single_line_msg[:60])
 
     renderables: list[RenderableType] = []
     if item.user_note:
@@ -210,7 +271,8 @@ def render_turn(
 
     title_base, color = _TURN_TITLES.get(turn.turn_type, (turn.turn_type, "white"))
     concept_label = concept_names.get(turn.concept_id, str(turn.concept_id)[:8])
-    title = f"{title_base} — {escape(concept_label)}"
+    title = f"{escape(title_base)} — {escape(concept_label)}"
+    safe_content = sanitize_terminal_text(turn.content)
 
     renderables: list[RenderableType] = []
     if turn.turn_type == "grade_feedback" and turn.rubric_result:
@@ -218,7 +280,7 @@ def render_turn(
         renderables.append(
             Text.from_markup(f"[bold]판정:[/bold] {format_status_badge(grade_val)}\n")
         )
-        renderables.append(Markdown(turn.content))
+        renderables.append(Markdown(safe_content))
 
         rubric_lines: list[str] = []
         matched = _render_string_list(turn.rubric_result.get("matched_points"))
@@ -249,9 +311,9 @@ def render_turn(
             renderables.append(
                 Text.from_markup(f"[bold green]질문:[/bold green] {escape(asked_q)}\n")
             )
-        renderables.append(Markdown(turn.content))
+        renderables.append(Markdown(safe_content))
     else:
-        renderables.append(Markdown(turn.content))
+        renderables.append(Markdown(safe_content))
 
     if turn.citations:
         cite_lines = ["\n[bold]공식 문서 근거 (Citation):[/bold]"]

@@ -130,9 +130,18 @@ export function DiffViewer({
   const [showContexts, setShowContexts] = useState(false);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (jumpTimerRef.current !== null) {
+        clearTimeout(jumpTimerRef.current);
+      }
+    };
+  }, []);
 
   const diffLines = useMemo(
-    () => (item.sanitized_diff ? item.sanitized_diff.split("\n") : []),
+    () => (item.sanitized_diff && item.sanitized_diff.trim() ? item.sanitized_diff.split("\n") : []),
     [item.sanitized_diff],
   );
   const sections = useMemo(
@@ -173,8 +182,12 @@ export function DiffViewer({
   function jumpToFile(sectionKey: string) {
     setShowContexts(false);
     setCollapsedFiles((prev) => ({ ...prev, [sectionKey]: false }));
-    setTimeout(() => {
+    if (jumpTimerRef.current !== null) {
+      clearTimeout(jumpTimerRef.current);
+    }
+    jumpTimerRef.current = setTimeout(() => {
       sectionRefs.current[sectionKey]?.scrollIntoView({ behavior: "smooth", block: "start" });
+      jumpTimerRef.current = null;
     }, 30);
   }
 

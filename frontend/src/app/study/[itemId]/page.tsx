@@ -149,9 +149,20 @@ export default function StudySessionPage() {
 
   useEffect(() => {
     let cancelled = false;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    prevTurnCountRef.current = 0;
+    setItem(null);
+    setSession(null);
+    setSessionMetrics(null);
+    setConfirmAbandon(false);
+    setAnswer("");
+    setStreamingDraft(null);
+    setStreamingStage(null);
     void loadStudySession(() => cancelled);
     return () => {
       cancelled = true;
+      streamAbortRef.current?.abort();
     };
   }, [loadStudySession]);
 

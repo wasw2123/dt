@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createApiToken, DTClientError, listApiTokens, revokeApiToken } from "@/lib/api";
 import type { ApiTokenSummary } from "@/lib/types";
 import { formatShortDate } from "./StatusBadge";
@@ -24,22 +24,36 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const busy = submitting || revokingId !== null;
+
+  function clearCopyTimer() {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    return () => clearCopyTimer();
+  }, []);
 
   useEffect(() => {
     if (!open) {
       return;
     }
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !busy) {
         onClose();
       }
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  }, [open, busy, onClose]);
 
   useEffect(() => {
     if (!open) {
+      clearCopyTimer();
       setNewlyIssuedToken(null);
       setCopiedNewToken(false);
       setConfirmRevokeId(null);
@@ -94,6 +108,7 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
     setSubmitting(true);
     try {
       const created = await createApiToken(cleanedName, resolvedDays);
+      clearCopyTimer();
       setNewlyIssuedToken({ id: created.id, token: created.api_token });
       setCopiedNewToken(false);
       setName("");
@@ -117,6 +132,7 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
     try {
       await revokeApiToken(tokenId);
       if (newlyIssuedToken?.id === tokenId) {
+        clearCopyTimer();
         setNewlyIssuedToken(null);
         setCopiedNewToken(false);
       }
@@ -137,7 +153,7 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
       aria-modal="true"
       aria-label="Personal API Token 관리"
       onClick={(e) => {
-        if (e.target === e.currentTarget) {
+        if (e.target === e.currentTarget && !busy) {
           onClose();
         }
       }}
@@ -152,8 +168,9 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+            className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             닫기
           </button>
@@ -184,8 +201,12 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
                     void navigator.clipboard
                       .writeText(newlyIssuedToken.token)
                       .then(() => {
+                        clearCopyTimer();
                         setCopiedNewToken(true);
-                        setTimeout(() => setCopiedNewToken(false), 2000);
+                        copyTimerRef.current = setTimeout(() => {
+                          setCopiedNewToken(false);
+                          copyTimerRef.current = null;
+                        }, 2000);
                       })
                       .catch(() => {
                         setErrorMsg("클립보드 복사에 실패했습니다. 토큰을 직접 선택해 복사하세요.");
@@ -283,7 +304,7 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={revokingId === tok.id}
+                            disabled={revokingId !== null}
                             onClick={() => void handleRevoke(tok.id)}
                             className={`cursor-pointer rounded border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
                               confirmRevokeId === tok.id

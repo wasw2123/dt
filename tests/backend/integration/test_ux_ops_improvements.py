@@ -15,11 +15,12 @@ from dt_backend.core.config import Settings
 from dt_backend.core.database import build_engine, build_session_factory
 from dt_backend.core.security import generate_api_token
 from dt_backend.main import create_app
-from dt_backend.models import ApiToken, Concept, IngestedItem, StudySession, User
+from dt_backend.models import ApiToken, Concept, IngestedItem, StudySession, StudyTurn, User
 from dt_backend.seeds.loader import load_all_seeds, set_owner_password
 from dt_backend.services.embedding_client import DeterministicHashEmbeddingClient
 from dt_backend.services.llm_client import MockLLMClient
 from dt_backend.services.rate_limiter import RedisSlidingWindowRateLimiter
+from dt_backend.worker.tasks import cleanup_expired_demo_users_async
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
 BACKEND_DIR = ROOT_DIR / "backend"
@@ -598,9 +599,13 @@ async def test_live_ux_defects_concept_isolation_web_priority_and_demo_consisten
     embedder = DeterministicHashEmbeddingClient(dimension=1024)
     rate_limiter = RedisSlidingWindowRateLimiter(redis_url, key_prefix="dt:uxtest")
 
-    def llm_responder(_sys_prompt: str, user_prompt: str, _tier: str) -> str:
+    def llm_responder(sys_prompt: str, user_prompt: str, _tier: str) -> str:
         if "[기존 표준 개념 후보 3건]" in user_prompt:
             return json.dumps({"matched_slug": None, "reason": "신규 사용자 전용 개념"})
+        if "간결하고 정확하게 설명" in sys_prompt:
+            return "데모 전용 개념의 핵심 원리 요약입니다."
+        if "출제자" in sys_prompt:
+            return "데모 전용 개념의 동작 원리를 설명하세요.\n<<<CRITERIA>>>\n- 핵심 원리"
         return json.dumps(
             {
                 "concepts": [
@@ -746,20 +751,88 @@ async def test_live_ux_defects_concept_isolation_web_priority_and_demo_consisten
                 )
                 assert idor_hist.status_code == 404
 
-                # 6) Deleting Demo user CASCADE-deletes its private non-seed concept row
-                async with session_factory() as cleanup_db:
-                    demo_user = await cleanup_db.get(User, demo_user_id)
+                # 5b) H2 regression: `.env` bypass via `# diff --git ` comment is blocked (400)
+                bypass_res = await client.post(
+                    "/api/v1/ingest/web",
+                    headers=owner_headers,
+                    json={
+                        "file_name": ".env",
+                        "raw_text": "# diff --git a/fake.py b/fake.py\nDB_PASS=supersecret\n",
+                    },
+                )
+                assert bypass_res.status_code == 400
+
+                # H2 regression: NUL byte, newline, and secret in file_name never cause 500 or leak
+                dirty_name_res = await client.post(
+                    "/api/v1/ingest/web",
+                    headers=owner_headers,
+                    json={
+                        "file_name": "app/clean.py:sk-abcdefghijklmnopqrstuvwx\x00\nFAKE",
+                        "raw_text": "def safe_fn(v: int) -> int:\n    return v + 1\n",
+                        "user_note": "메모 테스트",
+                    },
+                )
+                assert dirty_name_res.status_code == 200, dirty_name_res.text
+                dirty_detail = (
+                    await client.get(
+                        f"/api/v1/queue/{dirty_name_res.json()['ingested_item_id']}",
+                        headers=owner_headers,
+                    )
+                ).json()
+                assert "\x00" not in (dirty_detail["commit_message"] or "")
+                assert "\n" not in (dirty_detail["commit_message"] or "")
+                assert "sk-abcdefghijklmnopqrstuvwx" not in (dirty_detail["commit_message"] or "")
+
+                # 6) C1 regression: Demo starts a real study session (creating study_turns rows
+                # referencing its private concept), then expires and is deleted via
+                # `cleanup_expired_demo_users_async` with zero FK violation.
+                demo_sess_res = await client.post(
+                    "/api/v1/sessions",
+                    cookies=demo_cookies,
+                    headers=origin,
+                    json={"ingested_item_id": paste_body["ingested_item_id"]},
+                )
+                assert demo_sess_res.status_code == 200, demo_sess_res.text
+                demo_sess_id = uuid.UUID(demo_sess_res.json()["session_id"])
+
+                async with session_factory() as pre_del_db:
+                    turn_cnt = len(
+                        (
+                            await pre_del_db.scalars(
+                                select(StudyTurn).where(StudyTurn.session_id == demo_sess_id)
+                            )
+                        ).all()
+                    )
+                    assert turn_cnt >= 1
+                    demo_user = await pre_del_db.get(User, demo_user_id)
                     assert demo_user is not None
-                    await cleanup_db.delete(demo_user)
-                    await cleanup_db.commit()
+                    demo_user.expires_at = datetime.now(UTC) - timedelta(minutes=5)
+                    await pre_del_db.commit()
+
+                async with session_factory() as cleanup_db:
+                    deleted_count = await cleanup_expired_demo_users_async(cleanup_db)
+                    assert deleted_count >= 1
 
                 async with session_factory() as verify_db:
                     rem = await verify_db.scalar(
-                        select(Concept).where(
-                            Concept.slug == "demo-private-custom-isolation-concept"
-                        )
+                        select(Concept).where(Concept.id == uuid.UUID(demo_private_cid))
                     )
                     assert rem is None
+                    # Owner's own private copy with same slug must remain completely intact
+                    owner_copy = await verify_db.scalar(
+                        select(Concept).where(
+                            Concept.slug == "demo-private-custom-isolation-concept",
+                            Concept.owner_user_id.is_not(None),
+                        )
+                    )
+                    assert owner_copy is not None
+                    assert str(owner_copy.id) != demo_private_cid
+                    rem_turns = (
+                        await verify_db.scalars(
+                            select(StudyTurn).where(StudyTurn.session_id == demo_sess_id)
+                        )
+                    ).all()
+                    assert rem_turns == []
     finally:
         await rate_limiter.close()
         r_client.flushdb()

@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { isSafeHttpUrl } from "@/lib/api";
 
 interface MarkdownContentProps {
@@ -17,7 +17,7 @@ type BlockNode =
   | { kind: "paragraph"; lines: string[] };
 
 const INLINE_TOKEN_RE =
-  /(`[^`\n]{1,500}`|\*\*[^*\n]{1,500}\*\*|\*[^*\n]{1,500}\*|\[[^\[\]\n]{1,200}\]\(([^()\s]{1,2048})\))/g;
+  /(`[^`\n]{1,500}`|\*\*(?:`[^`\n]{1,200}`|[^*`\n]){1,500}\*\*|\*(?:`[^`\n]{1,200}`|[^*`\n]){1,500}\*|\[[^\[\]\n]{1,200}\]\(([^()\s]{1,2048})\))/g;
 
 function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
   const nodes: ReactNode[] = [];
@@ -195,12 +195,27 @@ function parseBlocks(raw: string): BlockNode[] {
 
 function CodeBlockView({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   async function handleCopy() {
     try {
       await navigator.clipboard.writeText(code);
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      timerRef.current = setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 1500);
     } catch {
       // Clipboard unavailable in restricted context
     }

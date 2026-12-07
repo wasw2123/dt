@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { DTClientError, ingestWebInput, listCuratedSamples } from "@/lib/api";
 import type { CuratedSampleDiff, IngestResponse } from "@/lib/types";
 
@@ -15,6 +15,7 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
   const router = useRouter();
   const [tab, setTab] = useState<"sample" | "github" | "paste">("sample");
   const [samples, setSamples] = useState<CuratedSampleDiff[]>([]);
+  const samplesRef = useRef<CuratedSampleDiff[]>([]);
   const [selectedSampleId, setSelectedSampleId] = useState<string>("");
   const [githubUrl, setGithubUrl] = useState("");
   const [fileName, setFileName] = useState("snippet.py");
@@ -50,6 +51,7 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
           return;
         }
         setSamples(list);
+        samplesRef.current = list;
         if (list.length > 0) {
           setSelectedSampleId((prev) => prev || list[0]?.sample_id || "");
         }
@@ -68,7 +70,7 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
 
   function resetForm() {
     setTab("sample");
-    setSelectedSampleId(samples[0]?.sample_id || "");
+    setSelectedSampleId(samplesRef.current[0]?.sample_id || "");
     setGithubUrl("");
     setFileName("snippet.py");
     setRawText("");
@@ -151,8 +153,9 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
           <h2 className="text-base font-semibold text-slate-900">코드 · 커밋 직접 등록</h2>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+            className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             닫기
           </button>

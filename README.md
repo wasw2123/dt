@@ -344,7 +344,7 @@ curl -H "Authorization: Bearer $DT_API_TOKEN" \
 # 정적 보안·품질 린트 (ruff S + B + ANN401 + ASYNC)
 uv run ruff check --select S,B,ANN401,ASYNC,UP,F,E,W,I packages backend cli tests
 
-# 단위 · 공유 · CLI · 평가 메트릭 테스트 (101건, DB/네트워크 불필요)
+# 단위 · 공유 · CLI · 평가 메트릭 테스트 (103건, DB/네트워크 불필요)
 uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
 
 # 통합 테스트 (14건, PostgreSQL + Redis + Ollama bge-m3)

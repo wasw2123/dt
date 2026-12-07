@@ -3,7 +3,7 @@
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import redis.asyncio as aioredis
 from fastapi import Depends, HTTPException, Request, status
@@ -67,7 +67,7 @@ for i = 1, num_checks do
     local key = KEYS[i]
     local window_ms = tonumber(ARGV[2 + (i - 1) * 2 + 1])
     local limit = tonumber(ARGV[2 + (i - 1) * 2 + 2])
-    local count = redis.call('ZCOUNT', key, now_ms - window_ms, '+inf')
+    local count = redis.call('ZCOUNT', key, '(' .. (now_ms - window_ms), '+inf')
     local rem = math.max(0, limit - count)
     if window_ms <= 3600000 then
         if rem < min_hour_rem then min_hour_rem = rem end
@@ -114,6 +114,18 @@ class DemoRateLimiter(Protocol):
     ) -> RateLimitDecision: ...
 
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class QuotaPeekableRateLimiter(Protocol):
+    async def peek_llm_quota(
+        self,
+        *,
+        user_id: uuid.UUID,
+        client_ip: str,
+        hourly_limit: int,
+        daily_limit: int,
+    ) -> RateLimitDecision: ...
 
 
 class RedisSlidingWindowRateLimiter:

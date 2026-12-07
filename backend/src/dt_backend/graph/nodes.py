@@ -60,24 +60,125 @@ def make_criteria_delimiter() -> str:
     return f"<<<CRITERIA_{secrets.token_hex(4)}>>>"
 
 
+_FENCED_CODE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+
+
+def _build_chunk_uuid_bracket_re(chunk_ids: Sequence[str]) -> re.Pattern[str]:
+    escaped_group = "|".join(re.escape(cid) for cid in chunk_ids)
+    # Match leading horizontal space + bracketed/parenthesized retrieved chunk_ids,
+    # capturing leading whitespace so only citation-adjacent spaces are cleaned locally.
+    return re.compile(
+        rf"([ \t]*)[\[\(](?:chunk_id\s*[:=]\s*)?(?:{escaped_group})"
+        rf"(?:\s*[,;/]\s*(?:chunk_id\s*[:=]\s*)?(?:{escaped_group}))*[\]\)]([ \t]*)",
+        re.IGNORECASE,
+    )
+
+
 def strip_inline_chunk_uuids(text: str, docs: Sequence[CitationDocDict]) -> str:
-    """Remove raw retrieved doc chunk_id UUID citations leaked inline in prose."""
+    """Remove raw retrieved doc chunk_id UUID citations leaked inline in prose.
+
+    Preserves fenced code blocks verbatim and never alters punctuation/indentation
+    outside matched citation spans.
+    """
     chunk_ids = [d["chunk_id"] for d in docs if d.get("chunk_id")]
     if not text or not chunk_ids:
         return text.strip()
 
-    escaped_group = "|".join(re.escape(cid) for cid in chunk_ids)
-    # Remove bracketed or parenthesized citation groups containing retrieved chunk_ids
-    # e.g. "[uuid]", "[chunk_id: uuid]", "[uuid1, uuid2]", "(chunk_id=uuid)"
-    bracket_re = re.compile(
-        rf"[ \t]*[\[\(](?:chunk_id\s*[:=]\s*)?(?:{escaped_group})"
-        rf"(?:\s*[,;/]\s*(?:chunk_id\s*[:=]\s*)?(?:{escaped_group}))*[\]\)]",
-        re.IGNORECASE,
-    )
-    cleaned = bracket_re.sub("", text)
-    # Clean stray space immediately before Korean/ASCII sentence punctuation
-    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
-    return cleaned.strip()
+    bracket_re = _build_chunk_uuid_bracket_re(chunk_ids)
+
+    def _replace_match(m: re.Match[str]) -> str:
+        lead = m.group(1)
+        trail = m.group(2)
+        after_char = m.string[m.end() : m.end() + 1]
+        # Collapse space before punctuation ONLY at the removed citation site
+        if after_char in ".,;:!?":
+            return ""
+        if lead and trail:
+            return " "
+        return lead or trail
+
+    segments = _FENCED_CODE_SPLIT_RE.split(text)
+    cleaned_segments: list[str] = []
+    for idx, seg in enumerate(segments):
+        if idx % 2 == 1:
+            # Odd indices are fenced ```...``` blocks: preserve verbatim
+            cleaned_segments.append(seg)
+        else:
+            cleaned_segments.append(bracket_re.sub(_replace_match, seg))
+    return "".join(cleaned_segments).strip()
+
+
+class InlineChunkUUIDStreamFilter:
+    """Low-latency SSE stream filter stripping retrieved chunk_id UUID citations on the fly.
+
+    Passes normal prose immediately with zero lag; buffers only while inside an open
+    `[` or `(` span up to 120 chars to check for retrieved chunk_ids before flushing.
+    """
+
+    def __init__(self, docs: Sequence[CitationDocDict]) -> None:
+        self._docs = list(docs)
+        self._chunk_ids = [d["chunk_id"] for d in docs if d.get("chunk_id")]
+        self._bracket_re = (
+            _build_chunk_uuid_bracket_re(self._chunk_ids) if self._chunk_ids else None
+        )
+        self._buf = ""
+        self._in_fence = False
+
+    def _clean_span(self, text: str) -> str:
+        if not self._bracket_re or not text:
+            return text
+        return self._bracket_re.sub(
+            lambda m: ""
+            if m.string[m.end() : m.end() + 1] in ".,;:!?"
+            else (" " if (m.group(1) and m.group(2)) else (m.group(1) or m.group(2))),
+            text,
+        )
+
+    def feed(self, chunk: str) -> str:
+        if not chunk or self._bracket_re is None:
+            return chunk
+        self._buf += chunk
+        if "```" in chunk:
+            # Toggle fence tracking conservatively; flush raw inside code blocks
+            if self._buf.count("```") % 2 == 1:
+                self._in_fence = not self._in_fence
+        if self._in_fence:
+            out = self._buf
+            self._buf = ""
+            return out
+
+        # Find the last unclosed `[` or `(` that might start a chunk_id citation
+        hold_from = -1
+        for opener, closer in (("[", "]"), ("(", ")")):
+            pos = self._buf.rfind(opener)
+            if pos != -1 and closer not in self._buf[pos:]:
+                # Include one optional preceding space so space+citation can collapse cleanly
+                start = pos - 1 if pos > 0 and self._buf[pos - 1] in " \t" else pos
+                if hold_from == -1 or start < hold_from:
+                    hold_from = start
+
+        if hold_from == -1:
+            out = self._clean_span(self._buf)
+            self._buf = ""
+            return out
+
+        # Never hold more than 120 chars or across a newline
+        tail = self._buf[hold_from:]
+        if "\n" in tail or len(tail) > 120:
+            out = self._clean_span(self._buf)
+            self._buf = ""
+            return out
+
+        head = self._buf[:hold_from]
+        self._buf = tail
+        return self._clean_span(head)
+
+    def flush(self) -> str:
+        if not self._buf:
+            return ""
+        out = self._buf if self._in_fence else self._clean_span(self._buf)
+        self._buf = ""
+        return out
 
 
 class QuestionCriteria(BaseModel):
@@ -417,6 +518,7 @@ def build_graph_nodes(
         tier: Literal["light", "strong"],
         temperature: float,
         max_tokens: int,
+        docs: Sequence[CitationDocDict] = (),
     ) -> LLMResponse:
         if not is_stream_active():
             return await llm.complete(
@@ -427,17 +529,21 @@ def build_graph_nodes(
                 max_tokens=max_tokens,
             )
 
-        async def _on_delta(chunk: str) -> None:
-            await emit_stream_event(
-                "delta",
-                {
-                    "turn_type": turn_type,
-                    "concept_id": concept_id,
-                    "chunk": chunk,
-                },
-            )
+        uuid_filter = InlineChunkUUIDStreamFilter(docs)
 
-        return await llm.stream_complete(
+        async def _on_delta(chunk: str) -> None:
+            visible = uuid_filter.feed(chunk)
+            if visible:
+                await emit_stream_event(
+                    "delta",
+                    {
+                        "turn_type": turn_type,
+                        "concept_id": concept_id,
+                        "chunk": visible,
+                    },
+                )
+
+        resp = await llm.stream_complete(
             system_prompt,
             user_prompt,
             tier=tier,
@@ -445,6 +551,17 @@ def build_graph_nodes(
             max_tokens=max_tokens,
             on_delta=_on_delta,
         )
+        trailing = uuid_filter.flush()
+        if trailing:
+            await emit_stream_event(
+                "delta",
+                {
+                    "turn_type": turn_type,
+                    "concept_id": concept_id,
+                    "chunk": trailing,
+                },
+            )
+        return resp
 
     async def brief_explain(state: StudyState) -> dict[str, object]:
         concept = _current_concept(state)
@@ -471,6 +588,7 @@ def build_graph_nodes(
             tier="light",
             temperature=0.2,
             max_tokens=700,
+            docs=state["retrieved_docs"],
         )
         event: TurnEventDict = {
             "concept_id": concept["concept_id"],
@@ -569,6 +687,7 @@ def build_graph_nodes(
             resp.content,
             delimiter=criteria_delim,
         )
+        question_text = strip_inline_chunk_uuids(question_text, state["retrieved_docs"])
         if not question_text:
             question_text = f"{concept['name']}의 핵심 동작 원리와 코드 맥락을 설명하세요."
         event: TurnEventDict = {
@@ -682,7 +801,9 @@ def build_graph_nodes(
             total_calls += resp_retry.call_count
             total_latency_ms += resp_retry.latency_ms
 
+        cleaned_feedback = strip_inline_chunk_uuids(verified.feedback_summary, docs)
         verified_dump: dict[str, object] = verified.model_dump()
+        verified_dump["feedback_summary"] = cleaned_feedback
         citations_payload: list[dict[str, object]] = [
             c.model_dump() for c in verified.valid_citations
         ]
@@ -690,7 +811,7 @@ def build_graph_nodes(
             "concept_id": concept["concept_id"],
             "turn_type": "grade_feedback",
             "drilldown_level": state["drilldown_level"],
-            "content": verified.feedback_summary,
+            "content": cleaned_feedback,
             "rubric_result": verified_dump,
             "citations": citations_payload,
             "token_usage": TokenUsageDict(
@@ -737,6 +858,7 @@ def build_graph_nodes(
             tier="strong",
             temperature=0.2,
             max_tokens=3000,
+            docs=state["retrieved_docs"],
         )
         event: TurnEventDict = {
             "concept_id": concept["concept_id"],
@@ -787,6 +909,7 @@ def build_graph_nodes(
             tier="strong",
             temperature=0.2,
             max_tokens=3200,
+            docs=state["retrieved_docs"],
         )
         event: TurnEventDict = {
             "concept_id": concept["concept_id"],
