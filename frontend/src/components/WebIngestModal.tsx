@@ -26,6 +26,7 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
 
   useEffect(() => {
     if (!open) {
+      setErrorMsg(null);
       return;
     }
     function handleKeyDown(e: KeyboardEvent) {
@@ -39,6 +40,7 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
 
   useEffect(() => {
     if (!open) {
+      setErrorMsg(null);
       return;
     }
     let cancelled = false;
@@ -62,6 +64,16 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
 
   if (!open) {
     return null;
+  }
+
+  function resetForm() {
+    setTab("sample");
+    setSelectedSampleId(samples[0]?.sample_id || "");
+    setGithubUrl("");
+    setFileName("snippet.py");
+    setRawText("");
+    setUserNote("");
+    setErrorMsg(null);
   }
 
   async function runIngest(mode: "study" | "queue") {
@@ -96,6 +108,7 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
                 user_note: userNote.trim() || undefined,
               });
 
+      resetForm();
       onIngested(resp);
       onClose();
       if (mode === "study" && resp.queue_status !== "skipped") {

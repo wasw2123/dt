@@ -407,7 +407,10 @@ export default function StudySessionPage() {
         {turn.turn_type === "followup_qa" && turn.rubric_result?.question && (
           <div className="mt-3 rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-slate-800">
             <span className="font-semibold text-emerald-900">질문: </span>
-            <span className="whitespace-pre-wrap">{turn.rubric_result.question}</span>
+            <InlineMarkdown
+              content={turn.rubric_result.question}
+              className="whitespace-pre-wrap break-words"
+            />
           </div>
         )}
 
