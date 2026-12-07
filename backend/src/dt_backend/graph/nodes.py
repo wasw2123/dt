@@ -2,7 +2,7 @@
 
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
 from langgraph.types import interrupt
@@ -35,6 +35,8 @@ _STYLE_RULES = (
     "- 비유를 쓰지 않고 정확한 기술 용어와 실행 구조로 직접 설명하세요.\n"
     "- 다른 분야에서 기원한 용어라면 정확한 용어와 함께 기원을 짧게 병기할 수 있습니다.\n"
     "- 제공된 공식 문서 근거에 없는 URL이나 청크 ID를 지어내지 마세요.\n"
+    "- 본문 문장 안에 chunk_id UUID(예: [3b9310f1-...])를 직접 적지 마세요. "
+    "출처는 하단 Citation 영역에 자동 표시됩니다.\n"
 )
 
 _BRIEF_EXPLAIN_SYSTEM = (
@@ -56,6 +58,26 @@ _STANDALONE_CRITERIA_RE = re.compile(
 def make_criteria_delimiter() -> str:
     """Generate a per-call nonce criteria delimiter unpredictable to untrusted diff content."""
     return f"<<<CRITERIA_{secrets.token_hex(4)}>>>"
+
+
+def strip_inline_chunk_uuids(text: str, docs: Sequence[CitationDocDict]) -> str:
+    """Remove raw retrieved doc chunk_id UUID citations leaked inline in prose."""
+    chunk_ids = [d["chunk_id"] for d in docs if d.get("chunk_id")]
+    if not text or not chunk_ids:
+        return text.strip()
+
+    escaped_group = "|".join(re.escape(cid) for cid in chunk_ids)
+    # Remove bracketed or parenthesized citation groups containing retrieved chunk_ids
+    # e.g. "[uuid]", "[chunk_id: uuid]", "[uuid1, uuid2]", "(chunk_id=uuid)"
+    bracket_re = re.compile(
+        rf"[ \t]*[\[\(](?:chunk_id\s*[:=]\s*)?(?:{escaped_group})"
+        rf"(?:\s*[,;/]\s*(?:chunk_id\s*[:=]\s*)?(?:{escaped_group}))*[\]\)]",
+        re.IGNORECASE,
+    )
+    cleaned = bracket_re.sub("", text)
+    # Clean stray space immediately before Korean/ASCII sentence punctuation
+    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
+    return cleaned.strip()
 
 
 class QuestionCriteria(BaseModel):
@@ -454,7 +476,7 @@ def build_graph_nodes(
             "concept_id": concept["concept_id"],
             "turn_type": "brief_explain",
             "drilldown_level": 0,
-            "content": resp.content.strip(),
+            "content": strip_inline_chunk_uuids(resp.content, state["retrieved_docs"]),
             "rubric_result": None,
             "citations": _docs_to_citation_dicts(state["retrieved_docs"]),
             "token_usage": _usage_dict(resp),
@@ -720,7 +742,7 @@ def build_graph_nodes(
             "concept_id": concept["concept_id"],
             "turn_type": "deep_explain_code",
             "drilldown_level": 1,
-            "content": resp.content.strip(),
+            "content": strip_inline_chunk_uuids(resp.content, state["retrieved_docs"]),
             "rubric_result": None,
             "citations": _docs_to_citation_dicts(state["retrieved_docs"]),
             "token_usage": _usage_dict(resp),
@@ -770,7 +792,7 @@ def build_graph_nodes(
             "concept_id": concept["concept_id"],
             "turn_type": "deep_explain_fundamental",
             "drilldown_level": 2,
-            "content": resp.content.strip(),
+            "content": strip_inline_chunk_uuids(resp.content, state["retrieved_docs"]),
             "rubric_result": None,
             "citations": _docs_to_citation_dicts(state["retrieved_docs"]),
             "token_usage": _usage_dict(resp),

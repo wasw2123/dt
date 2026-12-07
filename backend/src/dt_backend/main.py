@@ -37,7 +37,11 @@ from dt_backend.services.embedding_client import EmbeddingClient, build_embeddin
 from dt_backend.services.github_webhook import GitHubCommitFetcher, HttpxGitHubCommitFetcher
 from dt_backend.services.llm_client import LLMClient, build_llm_client
 from dt_backend.services.rag_retriever import HybridRagRetriever
-from dt_backend.services.rate_limiter import DemoRateLimiter, RedisSlidingWindowRateLimiter
+from dt_backend.services.rate_limiter import (
+    DemoRateLimiter,
+    RedisSlidingWindowRateLimiter,
+    extract_client_ip,
+)
 from dt_backend.services.session_service import to_psycopg_dsn
 from dt_backend.worker.tasks import CeleryWebhookDispatcher, WebhookTaskDispatcher
 
@@ -52,6 +56,13 @@ class HealthResponse(BaseModel):
     embedding_model: str
 
 
+class DemoQuotaInfo(BaseModel):
+    hourly_limit: int
+    hourly_remaining: int
+    daily_limit: int
+    daily_remaining: int
+
+
 class CurrentUserResponse(BaseModel):
     id: str
     email: str | None
@@ -59,6 +70,7 @@ class CurrentUserResponse(BaseModel):
     external_sub: str | None
     is_demo: bool
     expires_at: datetime | None = None
+    demo_quota: DemoQuotaInfo | None = None
 
 
 def create_app(
@@ -262,8 +274,35 @@ def create_app(
 
     @app.get("/api/v1/me", response_model=CurrentUserResponse)
     async def read_current_user(
+        request: Request,
         current_user: Annotated[User, Depends(get_current_user)],
     ) -> CurrentUserResponse:
+        demo_quota: DemoQuotaInfo | None = None
+        if current_user.is_demo:
+            hourly_limit = resolved_settings.demo_rate_limit_per_hour
+            daily_limit = resolved_settings.demo_rate_limit_per_day
+            hourly_rem = hourly_limit
+            daily_rem = daily_limit
+            limiter = getattr(request.app.state, "rate_limiter", None)
+            if isinstance(limiter, RedisSlidingWindowRateLimiter):
+                try:
+                    peek = await limiter.peek_llm_quota(
+                        user_id=current_user.id,
+                        client_ip=extract_client_ip(request),
+                        hourly_limit=hourly_limit,
+                        daily_limit=daily_limit,
+                    )
+                    hourly_rem = peek.hourly_remaining
+                    daily_rem = peek.daily_remaining
+                except Exception:
+                    logger.warning("demo_quota_peek_failed")
+            demo_quota = DemoQuotaInfo(
+                hourly_limit=hourly_limit,
+                hourly_remaining=hourly_rem,
+                daily_limit=daily_limit,
+                daily_remaining=daily_rem,
+            )
+
         return CurrentUserResponse(
             id=str(current_user.id),
             email=current_user.email,
@@ -271,6 +310,7 @@ def create_app(
             external_sub=current_user.external_sub,
             is_demo=current_user.is_demo,
             expires_at=current_user.expires_at,
+            demo_quota=demo_quota,
         )
 
     app.include_router(auth_router.router, prefix="/api/v1")

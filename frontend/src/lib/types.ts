@@ -14,6 +14,13 @@ export type TurnType =
   | "tradeoff_extra"
   | "followup_qa";
 
+export interface DemoQuotaInfo {
+  hourly_limit: number;
+  hourly_remaining: number;
+  daily_limit: number;
+  daily_remaining: number;
+}
+
 export interface CurrentUser {
   id: string;
   email: string | null;
@@ -21,6 +28,7 @@ export interface CurrentUser {
   external_sub: string | null;
   is_demo: boolean;
   expires_at: string | null;
+  demo_quota?: DemoQuotaInfo | null;
 }
 
 export interface AuthSessionResponse {

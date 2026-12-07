@@ -62,7 +62,12 @@ def load_cli_config(
     config_path: Path | None = None,
 ) -> CLIConfig:
     """Resolve CLI config with priority: CLI flags > env vars > config file > defaults."""
-    file_data = _load_toml_config(config_path or DEFAULT_CONFIG_PATH)
+    env_config_path = os.environ.get("DT_CONFIG_PATH")
+    resolved_config_path = (
+        config_path
+        or (Path(env_config_path).expanduser() if env_config_path else DEFAULT_CONFIG_PATH)
+    )
+    file_data = _load_toml_config(resolved_config_path)
 
     file_url = file_data.get("api_url")
     file_token = file_data.get("api_token")

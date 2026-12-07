@@ -1,8 +1,10 @@
 """Local dt CLI (`dt commit`, `dt code`, `dt list`, `dt study`, `dt status`) and aliases."""
 
+import contextlib
 import re
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -28,6 +30,7 @@ from dt_cli.git_collector import (
     prepare_commit_ingest,
 )
 from dt_cli.renderer import (
+    render_diff_preview,
     render_ingest_summary,
     render_mastery_status,
     render_queue_table,
@@ -70,8 +73,23 @@ def _make_console() -> Console:
     return Console()
 
 
-def _open_client(api_url: str | None, api_token: str | None) -> DTAPIClient:
-    cfg = load_cli_config(api_url_override=api_url, api_token_override=api_token)
+def _wait_status(console: Console, message: str) -> AbstractContextManager[object]:
+    """Show a Rich spinner in interactive terminals; stay clean in pipes/tests."""
+    if console.is_terminal:
+        return console.status(f"[cyan]{message}[/cyan]", spinner="dots")
+    return contextlib.nullcontext()
+
+
+def _open_client(
+    api_url: str | None,
+    api_token: str | None,
+    config_path: Path | None = None,
+) -> DTAPIClient:
+    cfg = load_cli_config(
+        api_url_override=api_url,
+        api_token_override=api_token,
+        config_path=config_path,
+    )
     return _client_factory(cfg)
 
 
@@ -139,7 +157,8 @@ def run_study_loop(
 ) -> SessionState:
     """Execute interactive terminal study session supporting /reveal, /multi, /abandon, Ctrl+C."""
     ask = prompt_fn or _prompt_fn
-    state = client.start_or_resume_session(ingested_item_id)
+    with _wait_status(console, "학습 세션 및 공식 문서 RAG 컨텍스트 준비 중..."):
+        state = client.start_or_resume_session(ingested_item_id)
     concept_names = {c.concept_id: f"{c.name} ({c.slug})" for c in state.target_concepts}
 
     if state.resumed:
@@ -157,7 +176,7 @@ def run_study_loop(
     while state.status == "active":
         try:
             raw_input = ask(
-                "\n입력 (/ask <질문>, /tradeoff, /multi, /reveal, /abandon, /quit) > "
+                "\n입력 (/diff, /ask <질문>, /tradeoff, /multi, /reveal, /abandon, /quit) > "
             )
         except (KeyboardInterrupt, EOFError):
             console.print(
@@ -169,7 +188,7 @@ def run_study_loop(
         cleaned = raw_input.strip()
         if not cleaned:
             console.print(
-                "[dim]답변 또는 /ask <질문>, /tradeoff, /multi, /reveal, "
+                "[dim]답변 또는 /diff, /ask <질문>, /tradeoff, /multi, /reveal, "
                 "/abandon, /quit을 입력하세요.[/dim]"
             )
             continue
@@ -182,8 +201,15 @@ def run_study_loop(
             )
             return state
 
+        if lowered == "/diff":
+            with _wait_status(console, "변경 코드(diff) 불러오는 중..."):
+                detail = client.get_queue_item_detail(ingested_item_id)
+            render_diff_preview(console, detail)
+            continue
+
         if lowered == "/abandon":
-            state = client.abandon_session(state.session_id)
+            with _wait_status(console, "세션 중단 처리 중..."):
+                state = client.abandon_session(state.session_id)
             console.print(
                 "[yellow][INFO] 학습 세션을 포기했습니다. "
                 "항목은 대기열(pending)로 복원되었습니다.[/yellow]"
@@ -202,13 +228,15 @@ def run_study_loop(
                     f"[yellow][INFO] 질문 내 민감정보 패턴 {masked_q}건을 "
                     "로컬에서 마스킹했습니다.[/yellow]"
                 )
-            state = client.ask_followup(state.session_id, sanitized_q)
+            with _wait_status(console, "자유 질문(/ask) 답변 생성 중 (채점 미반영)..."):
+                state = client.ask_followup(state.session_id, sanitized_q)
             for turn in state.new_turns:
                 render_turn(console, turn, concept_names)
             continue
 
         if lowered == "/tradeoff":
-            state = client.request_tradeoff(state.session_id)
+            with _wait_status(console, "실무 트레이드오프·운영 한계 보충 생성 중..."):
+                state = client.request_tradeoff(state.session_id)
             if state.new_turns:
                 for turn in state.new_turns:
                     render_turn(console, turn, concept_names)
@@ -249,7 +277,8 @@ def run_study_loop(
             lowered = cleaned.lower()
 
         if lowered in ("/reveal", "reveal", "모름"):
-            state = client.request_reveal(state.session_id)
+            with _wait_status(console, "심화 해설 및 보완 질문 생성 중..."):
+                state = client.request_reveal(state.session_id)
         else:
             # 1st-layer local secret masking on user answer before leaving local machine
             sanitized_answer, masked_cnt = mask_secrets_in_text(cleaned)
@@ -258,7 +287,8 @@ def run_study_loop(
                     f"[yellow][INFO] 답변 내 민감정보 패턴 {masked_cnt}건을 "
                     "로컬에서 마스킹했습니다.[/yellow]"
                 )
-            state = client.submit_answer(state.session_id, sanitized_answer)
+            with _wait_status(console, "루브릭 채점 및 피드백 생성 중..."):
+                state = client.submit_answer(state.session_id, sanitized_answer)
 
         for turn in state.new_turns:
             render_turn(console, turn, concept_names)
@@ -289,6 +319,7 @@ def _execute_commit(
     now: bool,
     api_url: str | None,
     token: str | None,
+    config_path: Path | None = None,
 ) -> None:
     console = _make_console()
     try:
@@ -315,8 +346,9 @@ def _execute_commit(
         raise typer.Exit(code=1) from None
 
     try:
-        with _open_client(api_url, token) as client:
-            resp = client.ingest_commit(prepared.request)
+        with _open_client(api_url, token, config_path) as client:
+            with _wait_status(console, "커밋 diff 분석 및 학습 개념 추출 중..."):
+                resp = client.ingest_commit(prepared.request)
             render_ingest_summary(console, resp, prepared.masking_report)
             if now:
                 if resp.queue_status == "skipped" or not resp.extracted_concepts:
@@ -338,6 +370,7 @@ def _execute_code(
     now: bool,
     api_url: str | None,
     token: str | None,
+    config_path: Path | None = None,
 ) -> None:
     console = _make_console()
     try:
@@ -362,8 +395,9 @@ def _execute_code(
         raise typer.Exit(code=1) from None
 
     try:
-        with _open_client(api_url, token) as client:
-            resp = client.ingest_code(prepared.request)
+        with _open_client(api_url, token, config_path) as client:
+            with _wait_status(console, "코드 분석 및 학습 개념 추출 중..."):
+                resp = client.ingest_code(prepared.request)
             render_ingest_summary(console, resp, prepared.masking_report)
             if now:
                 if resp.queue_status == "skipped" or not resp.extracted_concepts:
@@ -417,6 +451,10 @@ def commit_cmd(
     ] = False,
     api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
     token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config-path", help="읽을 설정 파일 경로 (기본: ~/.config/dt/config.toml)"),
+    ] = None,
 ) -> None:
     """Git 커밋 또는 스테이징 diff를 로컬 마스킹 후 학습 대기열에 등록합니다."""
     _execute_commit(
@@ -428,6 +466,7 @@ def commit_cmd(
         now=now,
         api_url=api_url,
         token=token,
+        config_path=config_path,
     )
 
 
@@ -459,6 +498,10 @@ def code_cmd(
     ] = False,
     api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
     token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config-path", help="읽을 설정 파일 경로 (기본: ~/.config/dt/config.toml)"),
+    ] = None,
 ) -> None:
     """지정 파일/줄 범위 코드 또는 워킹 트리 diff를 로컬 마스킹 후 등록합니다."""
     _execute_code(
@@ -468,6 +511,7 @@ def code_cmd(
         now=now,
         api_url=api_url,
         token=token,
+        config_path=config_path,
     )
 
 
@@ -483,11 +527,15 @@ def list_cmd(
     ] = 20,
     api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
     token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config-path", help="읽을 설정 파일 경로 (기본: ~/.config/dt/config.toml)"),
+    ] = None,
 ) -> None:
     """우선순위 순 학습 대기열과 자동 스킵 집계를 출력합니다."""
     console = _make_console()
     try:
-        with _open_client(api_url, token) as client:
+        with _open_client(api_url, token, config_path) as client:
             queue = client.list_queue(status_filter=status_filter, limit=limit)
             render_queue_table(console, queue)
     except (CLIConfigError, DTAPIError) as exc:
@@ -503,11 +551,15 @@ def study_cmd(
     ] = None,
     api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
     token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config-path", help="읽을 설정 파일 경로 (기본: ~/.config/dt/config.toml)"),
+    ] = None,
 ) -> None:
     """터미널에서 적응형 2단계 심화 학습 세션을 진행하거나 재개합니다."""
     console = _make_console()
     try:
-        with _open_client(api_url, token) as client:
+        with _open_client(api_url, token, config_path) as client:
             resolved_id = _resolve_item_id(client, item_id)
             if resolved_id is None:
                 console.print("[dim][INFO] 대기 중인 학습 항목이 없습니다.[/dim]")
@@ -527,11 +579,15 @@ def status_cmd(
     ] = None,
     api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
     token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config-path", help="읽을 설정 파일 경로 (기본: ~/.config/dt/config.toml)"),
+    ] = None,
 ) -> None:
     """도메인·개념별 이해도 현황(○/△/×/?)과 재발·복습 알림을 출력합니다."""
     console = _make_console()
     try:
-        with _open_client(api_url, token) as client:
+        with _open_client(api_url, token, config_path) as client:
             overview = client.get_mastery(domain=domain, status_filter=status_filter)
             render_mastery_status(console, overview)
     except (CLIConfigError, DTAPIError) as exc:
@@ -608,11 +664,15 @@ def metrics_cmd(
     ] = None,
     api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
     token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config-path", help="읽을 설정 파일 경로 (기본: ~/.config/dt/config.toml)"),
+    ] = None,
 ) -> None:
     """본인 계정의 LLM 토큰·지연·추정 비용 집계 또는 특정 세션 지표를 출력합니다."""
     console = _make_console()
     try:
-        with _open_client(api_url, token) as client:
+        with _open_client(api_url, token, config_path) as client:
             if session_id:
                 try:
                     parsed_sid = uuid.UUID(session_id.strip())
@@ -640,11 +700,15 @@ def skip_cmd(
     ] = False,
     api_url: Annotated[str | None, typer.Option("--api-url", help="백엔드 API URL")] = None,
     token: Annotated[str | None, typer.Option("--token", help="API 토큰")] = None,
+    config_path: Annotated[
+        Path | None,
+        typer.Option("--config-path", help="읽을 설정 파일 경로 (기본: ~/.config/dt/config.toml)"),
+    ] = None,
 ) -> None:
     """대기열 항목을 수동 스킵하거나(--restore 시) 다시 대기열로 복원합니다."""
     console = _make_console()
     try:
-        with _open_client(api_url, token) as client:
+        with _open_client(api_url, token, config_path) as client:
             resolved_id = _resolve_item_id(client, item_id)
             if resolved_id is None:
                 raise DTAPIError("대상 학습 항목을 찾을 수 없습니다.")

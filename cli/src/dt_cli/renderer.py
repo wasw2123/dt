@@ -2,13 +2,17 @@
 
 import uuid
 
-from rich.console import Console
+from rich.console import Console, Group, RenderableType
+from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
+from rich.syntax import Syntax
 from rich.table import Table
+from rich.text import Text
 
 from dt_cli.api_client import (
     MasteryOverview,
+    QueueItemDetail,
     QueueListResponse,
     SessionMetricsResponse,
     SessionState,
@@ -25,15 +29,12 @@ _STATUS_SYMBOLS: dict[str, str] = {
 }
 
 _TURN_TITLES: dict[str, tuple[str, str]] = {
-    "brief_explain": ("핵심 원리 요약 (brief_explain)", "cyan"),
-    "question": ("확인 질문 (question)", "bright_blue"),
-    "grade_feedback": ("채점 피드백 (grade_feedback)", "magenta"),
-    "deep_explain_code": ("1차 심화 — 코드 맥락 상세 해설 (deep_explain_code)", "yellow"),
-    "deep_explain_fundamental": (
-        "2차 심화 — 선행 기본기 원리 분해 (deep_explain_fundamental)",
-        "red",
-    ),
-    "tradeoff_extra": ("실무 트레이드오프 보충 (tradeoff_extra)", "blue"),
+    "brief_explain": ("핵심 원리 요약", "cyan"),
+    "question": ("확인 질문", "bright_blue"),
+    "grade_feedback": ("채점 피드백", "magenta"),
+    "deep_explain_code": ("1차 심화 — 코드 맥락 상세 해설", "yellow"),
+    "deep_explain_fundamental": ("2차 심화 — 선행 기본기 원리 분해", "red"),
+    "tradeoff_extra": ("실무 트레이드오프 보충", "blue"),
     "followup_qa": ("자유 질문 · 답변 (/ask)", "green"),
 }
 
@@ -160,6 +161,45 @@ def _render_string_list(items: object) -> list[str]:
     return [str(x).strip() for x in items if str(x).strip()]
 
 
+def render_diff_preview(console: Console, item: QueueItemDetail, *, max_lines: int = 80) -> None:
+    """Render masked diff or code snippet inside a Rich panel for `/diff` during `dt study`."""
+    raw = (item.sanitized_diff or "").strip()
+    if not raw:
+        console.print("[dim]표시할 변경 코드(diff)가 없습니다.[/dim]")
+        return
+
+    all_lines = raw.splitlines()
+    clipped = all_lines[:max_lines]
+    lexer = "diff" if "diff --git " in raw else "python"
+    header_bits = [item.repo_name or item.source_type]
+    if item.commit_sha:
+        header_bits.append(item.commit_sha[:8])
+    if item.commit_message:
+        header_bits.append(item.commit_message[:60])
+
+    renderables: list[RenderableType] = []
+    if item.user_note:
+        renderables.append(
+            Text.from_markup(f"[bold yellow]학습 메모:[/bold yellow] {escape(item.user_note)}\n")
+        )
+    renderables.append(
+        Syntax("\n".join(clipped), lexer, line_numbers=True, word_wrap=False)
+    )
+    if len(all_lines) > max_lines:
+        renderables.append(
+            Text.from_markup(
+                f"\n[dim]... 총 {len(all_lines)}줄 중 상위 {max_lines}줄 표시됨[/dim]"
+            )
+        )
+    console.print(
+        Panel(
+            Group(*renderables),
+            title=f"변경 코드 · Diff ({escape(' · '.join(header_bits))})",
+            border_style="bright_black",
+        )
+    )
+
+
 def render_turn(
     console: Console,
     turn: StudyTurnItem,
@@ -172,28 +212,33 @@ def render_turn(
     concept_label = concept_names.get(turn.concept_id, str(turn.concept_id)[:8])
     title = f"{title_base} — {escape(concept_label)}"
 
-    body_parts: list[str] = []
+    renderables: list[RenderableType] = []
     if turn.turn_type == "grade_feedback" and turn.rubric_result:
         grade_val = str(turn.rubric_result.get("grade") or "")
-        body_parts.append(f"[bold]판정:[/bold] {format_status_badge(grade_val)}")
-        body_parts.append(escape(turn.content))
+        renderables.append(
+            Text.from_markup(f"[bold]판정:[/bold] {format_status_badge(grade_val)}\n")
+        )
+        renderables.append(Markdown(turn.content))
 
+        rubric_lines: list[str] = []
         matched = _render_string_list(turn.rubric_result.get("matched_points"))
         missing = _render_string_list(turn.rubric_result.get("missing_points"))
         miscon = _render_string_list(turn.rubric_result.get("misconceptions"))
         if matched:
             joined = "; ".join(escape(x) for x in matched)
-            body_parts.append(f"[green]정확히 설명한 요소:[/green] {joined}")
+            rubric_lines.append(f"[green]정확히 설명한 요소:[/green] {joined}")
         if missing:
             joined = "; ".join(escape(x) for x in missing)
-            body_parts.append(f"[yellow]누락된 요소:[/yellow] {joined}")
+            rubric_lines.append(f"[yellow]누락된 요소:[/yellow] {joined}")
         if miscon:
             joined = "; ".join(escape(x) for x in miscon)
-            body_parts.append(f"[red]오개념:[/red] {joined}")
+            rubric_lines.append(f"[red]오개념:[/red] {joined}")
         if turn.rubric_result.get("citations_unverified"):
-            body_parts.append(
+            rubric_lines.append(
                 "[yellow][출처 미검증] 검색된 공식 문서 출처와 일치하는 인용이 없습니다.[/yellow]"
             )
+        if rubric_lines:
+            renderables.append(Text.from_markup("\n" + "\n".join(rubric_lines)))
     elif turn.turn_type == "followup_qa":
         asked_q = (
             str(turn.rubric_result.get("question") or "").strip()
@@ -201,20 +246,22 @@ def render_turn(
             else ""
         )
         if asked_q:
-            body_parts.append(f"[bold green]질문:[/bold green] {escape(asked_q)}")
-        body_parts.append(escape(turn.content))
+            renderables.append(
+                Text.from_markup(f"[bold green]질문:[/bold green] {escape(asked_q)}\n")
+            )
+        renderables.append(Markdown(turn.content))
     else:
-        body_parts.append(escape(turn.content))
+        renderables.append(Markdown(turn.content))
 
     if turn.citations:
-        cite_lines = ["[bold]공식 문서 근거 (Citation):[/bold]"]
+        cite_lines = ["\n[bold]공식 문서 근거 (Citation):[/bold]"]
         for c in turn.citations:
             cite_lines.append(
                 f"  - {escape(c.source_name)} / {escape(c.section_title)} ({escape(c.source_url)})"
             )
-        body_parts.append("\n".join(cite_lines))
+        renderables.append(Text.from_markup("\n".join(cite_lines)))
 
-    console.print(Panel("\n\n".join(body_parts), title=title, border_style=color))
+    console.print(Panel(Group(*renderables), title=title, border_style=color))
 
 
 def render_session_completion(console: Console, state: SessionState) -> None:

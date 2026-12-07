@@ -3,6 +3,7 @@
 import hashlib
 import uuid
 from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Literal
 
 from sqlalchemy import select
@@ -42,6 +43,32 @@ from dt_shared.schemas import (
 
 class IngestValidationError(ValueError):
     """Raised when an ingest request contains no analyzable code after masking/filtering."""
+
+
+_SUFFIX_LANGUAGE_MAP: dict[str, str] = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".sql": "sql",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".sh": "bash",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".json": "json",
+    ".toml": "toml",
+}
+
+
+def _infer_snippet_language(file_path: str) -> str:
+    p = PurePosixPath(file_path.replace("\\", "/"))
+    if p.name.lower() == "dockerfile":
+        return "dockerfile"
+    return _SUFFIX_LANGUAGE_MAP.get(p.suffix.lower(), "text")
 
 
 def _compute_analysis_cache_key(sanitized_text: str, user_note: str | None) -> str:
@@ -185,8 +212,12 @@ class IngestService:
     ) -> IngestResponse:
         is_unified_diff = "diff --git " in req.diff_or_code_text
         target_path = None
+        commit_label: str | None = None
         if req.target_spec:
-            target_path = req.target_spec.split(":", 1)[0].strip()
+            cleaned_spec = req.target_spec.strip()
+            target_path = cleaned_spec.split(":", 1)[0].strip()
+            if cleaned_spec:
+                commit_label = cleaned_spec[:200]
         return await self._ingest(
             db=db,
             llm=llm,
@@ -198,7 +229,7 @@ class IngestService:
             target_file_path=target_path,
             repo_name=req.repo_name,
             commit_sha=None,
-            commit_message=None,
+            commit_message=commit_label,
             user_note=req.user_note,
             file_contexts=req.file_contexts,
         )
@@ -268,6 +299,28 @@ class IngestService:
                 update={"masked_secret_count": total_masked}
             )
 
+        if (
+            is_raw_code_only
+            and target_file_path
+            and sanitized_text.strip()
+            and not sanitized_contexts
+        ):
+            norm_path = target_file_path.strip().replace("\\", "/")
+            while norm_path.startswith("./"):
+                norm_path = norm_path.removeprefix("./")
+            if norm_path and not is_excluded_path(norm_path):
+                line_total = max(1, len(sanitized_text.splitlines()))
+                sanitized_contexts = [
+                    FileContextSnippet(
+                        file_path=norm_path,
+                        start_line=1,
+                        end_line=line_total,
+                        symbol_name=None,
+                        language=_infer_snippet_language(norm_path),
+                        content=sanitized_text[:4000],
+                    )
+                ]
+
         if not sanitized_text.strip():
             if source_type == "webhook":
                 skipped_item = IngestedItem(
@@ -332,7 +385,7 @@ class IngestService:
                 commit_message=commit_message,
             )
             normalized = await self._extractor.normalize_candidates(
-                db, llm, embedder, candidates
+                db, llm, embedder, candidates, owner_user_id=user.id
             )
 
         # 5. Match against user's mastery DB and apply PRD 4.1/4.2 priority & regression rules

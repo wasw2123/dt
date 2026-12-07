@@ -57,6 +57,28 @@ end
 return {1, 0, min_hour_rem, min_day_rem}
 """
 
+_PEEK_WINDOW_LUA = """
+local now_ms = tonumber(ARGV[1])
+local num_checks = tonumber(ARGV[2])
+local min_hour_rem = 999999
+local min_day_rem = 999999
+
+for i = 1, num_checks do
+    local key = KEYS[i]
+    local window_ms = tonumber(ARGV[2 + (i - 1) * 2 + 1])
+    local limit = tonumber(ARGV[2 + (i - 1) * 2 + 2])
+    local count = redis.call('ZCOUNT', key, now_ms - window_ms, '+inf')
+    local rem = math.max(0, limit - count)
+    if window_ms <= 3600000 then
+        if rem < min_hour_rem then min_hour_rem = rem end
+    else
+        if rem < min_day_rem then min_day_rem = rem end
+    end
+end
+
+return {min_hour_rem, min_day_rem}
+"""
+
 
 @dataclass(frozen=True)
 class RateLimitDecision:
@@ -139,6 +161,46 @@ class RedisSlidingWindowRateLimiter:
             retry_after_seconds=int(raw[1]),
             hourly_remaining=int(raw[2]),
             daily_remaining=int(raw[3]),
+        )
+
+    async def peek_llm_quota(
+        self,
+        *,
+        user_id: uuid.UUID,
+        client_ip: str,
+        hourly_limit: int,
+        daily_limit: int,
+    ) -> RateLimitDecision:
+        """Read current remaining hourly/daily demo quota without consuming a hit."""
+        now_ms = int(time.time() * 1000)
+        hour_ms = 3_600_000
+        day_ms = 86_400_000
+        keys = [
+            f"{self._prefix}:llm:u:{user_id}:1h",
+            f"{self._prefix}:llm:u:{user_id}:24h",
+            f"{self._prefix}:llm:ip:{client_ip}:1h",
+            f"{self._prefix}:llm:ip:{client_ip}:24h",
+        ]
+        args: list[int] = [
+            now_ms,
+            4,
+            hour_ms,
+            hourly_limit,
+            day_ms,
+            daily_limit,
+            hour_ms,
+            hourly_limit,
+            day_ms,
+            daily_limit,
+        ]
+        raw = await self._redis.eval(_PEEK_WINDOW_LUA, len(keys), *keys, *args)
+        hour_rem = int(raw[0])
+        day_rem = int(raw[1])
+        return RateLimitDecision(
+            allowed=hour_rem > 0 and day_rem > 0,
+            retry_after_seconds=0,
+            hourly_remaining=hour_rem,
+            daily_remaining=day_rem,
         )
 
     async def check_and_consume_demo_create(

@@ -16,9 +16,10 @@ from dt_backend.core.database import build_engine, build_session_factory
 from dt_backend.core.security import generate_api_token
 from dt_backend.main import create_app
 from dt_backend.models import ApiToken, Concept, IngestedItem, StudySession, User
-from dt_backend.seeds.loader import set_owner_password
+from dt_backend.seeds.loader import load_all_seeds, set_owner_password
 from dt_backend.services.embedding_client import DeterministicHashEmbeddingClient
 from dt_backend.services.llm_client import MockLLMClient
+from dt_backend.services.rate_limiter import RedisSlidingWindowRateLimiter
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
 BACKEND_DIR = ROOT_DIR / "backend"
@@ -570,4 +571,196 @@ async def test_ux_ops_skip_abandon_delta_streaming_tokens_password_and_gin_histo
                 )
                 assert over_cap.status_code == 409
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_ux_defects_concept_isolation_web_priority_and_demo_consistency() -> None:
+    """Regression suite for live-audit defects:
+    - Non-seed concepts are owner-scoped (no Demo->Owner leakage, CASCADE deleted with Demo user)
+    - Cross-tenant `/mastery/{private_concept_id}/history` returns 404
+    - `web_input` with `user_note` gets priority 100 and preserves pasted filename in queue detail
+    - Demo preview sample has consistent `partial` grade/status and exact composite-index citation
+    - Demo `/api/v1/me` reports real Redis remaining `demo_quota`
+    """
+    import redis
+
+    settings = Settings()
+    db_url = settings.test_database_url
+    _run_alembic("upgrade", "head", database_url=db_url)
+
+    redis_url = "redis://localhost:6380/13"
+    r_client = redis.Redis.from_url(redis_url)
+    r_client.flushdb()
+
+    engine = build_engine(db_url)
+    session_factory = build_session_factory(engine)
+    embedder = DeterministicHashEmbeddingClient(dimension=1024)
+    rate_limiter = RedisSlidingWindowRateLimiter(redis_url, key_prefix="dt:uxtest")
+
+    def llm_responder(_sys_prompt: str, user_prompt: str, _tier: str) -> str:
+        if "[기존 표준 개념 후보 3건]" in user_prompt:
+            return json.dumps({"matched_slug": None, "reason": "신규 사용자 전용 개념"})
+        return json.dumps(
+            {
+                "concepts": [
+                    {
+                        "suggested_slug": "demo-private-custom-isolation-concept",
+                        "domain": "db-sql",
+                        "name": "데모 전용 커스텀 격리 개념",
+                        "summary": "데모 계정 삭제 시 함께 제거되어야 하는 비시드 개념입니다.",
+                        "code_evidence": "app/demo_only.py L1-L3",
+                        "regression_risk": False,
+                        "risk_reason": None,
+                    }
+                ]
+            }
+        )
+
+    try:
+        async with session_factory() as db:
+            await db.execute(
+                text(
+                    "TRUNCATE TABLE study_turns, study_sessions, ingested_items, "
+                    "user_concept_mastery, api_tokens, doc_chunks, concepts, users CASCADE"
+                )
+            )
+            await db.commit()
+
+            seed_summary = await load_all_seeds(
+                db,
+                embedder,
+                owner_email="owner-iso@example.com",
+                issue_cli_token=True,
+            )
+            assert seed_summary.issued_api_token is not None
+            owner_headers = {"Authorization": f"Bearer {seed_summary.issued_api_token}"}
+
+        app = create_app(
+            settings=settings,
+            engine=engine,
+            llm_client=MockLLMClient(responder=llm_responder),
+            embedding_client=embedder,
+            rate_limiter=rate_limiter,
+        )
+        async with app.router.lifespan_context(app):
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                origin = {"Origin": "http://localhost:3000"}
+
+                # 1) Create isolated Demo session
+                demo_res = await client.post("/api/v1/auth/demo", headers=origin)
+                assert demo_res.status_code == 201
+                demo_body = demo_res.json()
+                demo_user_id = uuid.UUID(demo_body["user_id"])
+                demo_cookie = demo_res.cookies.get("dt_session")
+                assert demo_cookie is not None
+                demo_cookies = {"dt_session": demo_cookie}
+
+                # 2) Demo `/me` reports full initial Redis quota; Owner `/me` has demo_quota=None
+                demo_me_before = await client.get("/api/v1/me", cookies=demo_cookies)
+                assert demo_me_before.status_code == 200
+                quota_before = demo_me_before.json()["demo_quota"]
+                assert quota_before is not None
+                assert quota_before["hourly_limit"] == settings.demo_rate_limit_per_hour
+                assert quota_before["hourly_remaining"] == settings.demo_rate_limit_per_hour
+                assert quota_before["daily_remaining"] == settings.demo_rate_limit_per_day
+
+                owner_me = await client.get("/api/v1/me", headers=owner_headers)
+                assert owner_me.status_code == 200
+                assert owner_me.json()["demo_quota"] is None
+
+                # 3) Demo completed preview sample has consistent partial status & exact citation
+                preview_session_id = demo_body["preview_session_id"]
+                assert preview_session_id is not None
+                prev_res = await client.get(
+                    f"/api/v1/sessions/{preview_session_id}", cookies=demo_cookies
+                )
+                assert prev_res.status_code == 200
+                prev_sess = prev_res.json()
+                assert prev_sess["target_concepts"][0]["slug"] == "db-composite-index-column-order"
+                assert prev_sess["target_concepts"][0]["current_status"] == "partial"
+                grade_turns = [
+                    t for t in prev_sess["turns"] if t["turn_type"] == "grade_feedback"
+                ]
+                assert len(grade_turns) == 1
+                assert grade_turns[0]["rubric_result"]["grade"] == "partial"
+                assert any(
+                    "복합 인덱스" in cite["section_title"]
+                    for cite in grade_turns[0]["citations"]
+                )
+
+                # 4) Demo pastes raw code with filename + focus note -> P100, filename preserved
+                paste_res = await client.post(
+                    "/api/v1/ingest/web",
+                    cookies=demo_cookies,
+                    headers=origin,
+                    json={
+                        "file_name": "app/demo_only.py",
+                        "raw_text": (
+                            "def custom_isolation_helper(x: int) -> int:\n"
+                            "    return x * 2\n"
+                        ),
+                        "user_note": "데모 커스텀 메모",
+                    },
+                )
+                assert paste_res.status_code == 200, paste_res.text
+                paste_body = paste_res.json()
+                assert paste_body["priority_score"] == 100
+                assert len(paste_body["extracted_concepts"]) == 1
+                demo_private_cid = paste_body["extracted_concepts"][0]["concept_id"]
+                assert (
+                    paste_body["extracted_concepts"][0]["slug"]
+                    == "demo-private-custom-isolation-concept"
+                )
+
+                # Quota decremented by 1 in Redis
+                demo_me_after = await client.get("/api/v1/me", cookies=demo_cookies)
+                quota_after = demo_me_after.json()["demo_quota"]
+                assert quota_after["hourly_remaining"] == quota_before["hourly_remaining"] - 1
+                assert quota_after["daily_remaining"] == quota_before["daily_remaining"] - 1
+
+                # Queue detail preserves pasted filename in commit_message & file_contexts
+                detail_res = await client.get(
+                    f"/api/v1/queue/{paste_body['ingested_item_id']}",
+                    cookies=demo_cookies,
+                )
+                assert detail_res.status_code == 200
+                detail_json = detail_res.json()
+                assert detail_json["commit_message"] == "app/demo_only.py"
+                assert detail_json["file_contexts"][0]["file_path"] == "app/demo_only.py"
+
+                # 5) Tenant isolation: Demo sees private concept; Owner cannot see or query it
+                demo_mastery = (await client.get("/api/v1/mastery", cookies=demo_cookies)).json()
+                demo_slugs = {c["slug"] for c in demo_mastery["concepts"]}
+                assert "demo-private-custom-isolation-concept" in demo_slugs
+
+                owner_mastery = (await client.get("/api/v1/mastery", headers=owner_headers)).json()
+                owner_slugs = {c["slug"] for c in owner_mastery["concepts"]}
+                assert "demo-private-custom-isolation-concept" not in owner_slugs
+                assert owner_mastery["total_concepts"] == seed_summary.concepts_upserted
+
+                idor_hist = await client.get(
+                    f"/api/v1/mastery/{demo_private_cid}/history",
+                    headers=owner_headers,
+                )
+                assert idor_hist.status_code == 404
+
+                # 6) Deleting Demo user CASCADE-deletes its private non-seed concept row
+                async with session_factory() as cleanup_db:
+                    demo_user = await cleanup_db.get(User, demo_user_id)
+                    assert demo_user is not None
+                    await cleanup_db.delete(demo_user)
+                    await cleanup_db.commit()
+
+                async with session_factory() as verify_db:
+                    rem = await verify_db.scalar(
+                        select(Concept).where(
+                            Concept.slug == "demo-private-custom-isolation-concept"
+                        )
+                    )
+                    assert rem is None
+    finally:
+        await rate_limiter.close()
+        r_client.flushdb()
         await engine.dispose()

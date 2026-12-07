@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { DTClientError, getConceptHistory, isSafeHttpUrl } from "@/lib/api";
 import type { ConceptHistoryResponse } from "@/lib/types";
-import { MarkdownContent } from "./MarkdownContent";
+import { InlineMarkdown, MarkdownContent } from "./MarkdownContent";
 import { formatShortDate, StatusBadge } from "./StatusBadge";
 
 interface ConceptHistoryDrawerProps {
@@ -22,6 +22,19 @@ export function ConceptHistoryDrawer({ conceptId, onClose }: ConceptHistoryDrawe
   const [data, setData] = useState<ConceptHistoryResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!conceptId) {
+      return;
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [conceptId, onClose]);
 
   useEffect(() => {
     if (!conceptId) {
@@ -65,6 +78,11 @@ export function ConceptHistoryDrawer({ conceptId, onClose }: ConceptHistoryDrawe
       role="dialog"
       aria-modal="true"
       aria-label="개념 이해도 및 과거 오답·커밋 이력"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div className="flex h-full w-full max-w-xl flex-col bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
@@ -216,16 +234,20 @@ export function ConceptHistoryDrawer({ conceptId, onClose }: ConceptHistoryDrawe
 
                         {turn.rubric_result?.missing_points &&
                           turn.rubric_result.missing_points.length > 0 && (
-                            <p className="mt-2 text-amber-800">
+                            <p className="mt-2 break-words text-amber-800">
                               <span className="font-semibold">누락: </span>
-                              {turn.rubric_result.missing_points.join("; ")}
+                              <InlineMarkdown
+                                content={turn.rubric_result.missing_points.join("; ")}
+                              />
                             </p>
                           )}
                         {turn.rubric_result?.misconceptions &&
                           turn.rubric_result.misconceptions.length > 0 && (
-                            <p className="mt-1 text-rose-800">
+                            <p className="mt-1 break-words text-rose-800">
                               <span className="font-semibold">오개념: </span>
-                              {turn.rubric_result.misconceptions.join("; ")}
+                              <InlineMarkdown
+                                content={turn.rubric_result.misconceptions.join("; ")}
+                              />
                             </p>
                           )}
 

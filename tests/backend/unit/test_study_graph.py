@@ -553,3 +553,24 @@ async def test_criteria_parser_hardening_nonce_drift_inline_collision_and_blank_
     assert res == ["항목 1", "항목 2"]
     assert "<untrusted_data_" in seen_usr[0]
     assert "Prompt Injection 방어" in seen_sys[0]
+
+
+def test_strip_inline_chunk_uuids_removes_doc_ids_but_preserves_other_uuids() -> None:
+    from dt_backend.graph.nodes import strip_inline_chunk_uuids
+
+    doc_a = SAMPLE_DOC
+    doc_b: CitationDocDict = {
+        **SAMPLE_DOC,
+        "chunk_id": "22222222-2222-2222-2222-222222222222",
+    }
+    unrelated_uuid = "99999999-9999-9999-9999-999999999999"
+    raw = (
+        f"동기 호출은 이벤트 루프를 막습니다 [{doc_a['chunk_id']}]. "
+        f"커넥션 풀을 재사용하세요 (chunk_id: {doc_a['chunk_id']}, {doc_b['chunk_id']}). "
+        f"예시 코드의 uuid.UUID('{unrelated_uuid}')는 유지되어야 합니다."
+    )
+    cleaned = strip_inline_chunk_uuids(raw, [doc_a, doc_b])
+    assert doc_a["chunk_id"] not in cleaned
+    assert doc_b["chunk_id"] not in cleaned
+    assert " ." not in cleaned
+    assert unrelated_uuid in cleaned

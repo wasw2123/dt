@@ -19,7 +19,7 @@ type BlockNode =
 const INLINE_TOKEN_RE =
   /(`[^`\n]{1,500}`|\*\*[^*\n]{1,500}\*\*|\*[^*\n]{1,500}\*|\[[^\[\]\n]{1,200}\]\(([^()\s]{1,2048})\))/g;
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let matchIdx = 0;
@@ -42,21 +42,24 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
         </code>,
       );
     } else if (token.startsWith("**") && token.endsWith("**")) {
+      const inner = token.slice(2, -2);
       nodes.push(
         <strong key={key} className="font-semibold text-slate-900">
-          {token.slice(2, -2)}
+          {depth < 2 ? renderInline(inner, `${key}-b`, depth + 1) : inner}
         </strong>,
       );
     } else if (token.startsWith("*") && token.endsWith("*")) {
+      const inner = token.slice(1, -1);
       nodes.push(
         <em key={key} className="italic">
-          {token.slice(1, -1)}
+          {depth < 2 ? renderInline(inner, `${key}-i`, depth + 1) : inner}
         </em>,
       );
     } else if (token.startsWith("[")) {
       const splitIdx = token.indexOf("](");
       const label = token.slice(1, splitIdx);
       const rawUrl = token.slice(splitIdx + 2, -1);
+      const renderedLabel = depth < 2 ? renderInline(label, `${key}-a`, depth + 1) : label;
       if (isSafeHttpUrl(rawUrl)) {
         nodes.push(
           <a
@@ -66,11 +69,11 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
             rel="noopener noreferrer"
             className="text-sky-700 underline hover:text-sky-900"
           >
-            {label}
+            {renderedLabel}
           </a>,
         );
       } else {
-        nodes.push(<span key={key}>{label}</span>);
+        nodes.push(<span key={key}>{renderedLabel}</span>);
       }
     } else {
       nodes.push(token);
@@ -82,6 +85,11 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     nodes.push(text.slice(lastIndex));
   }
   return nodes;
+}
+
+/** Inline-only XSS-safe Markdown renderer (for rubric bullet items & short notes). */
+export function InlineMarkdown({ content, className = "" }: MarkdownContentProps) {
+  return <span className={className}>{renderInline(content, "inline")}</span>;
 }
 
 function parseBlocks(raw: string): BlockNode[] {
@@ -199,7 +207,7 @@ function CodeBlockView({ language, code }: { language: string; code: string }) {
   }
 
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-slate-800 bg-slate-950 text-slate-100">
+    <div className="my-2 max-w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 text-slate-100">
       <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3 py-1 font-mono text-[11px] text-slate-400">
         <span>{language}</span>
         <button
@@ -210,7 +218,7 @@ function CodeBlockView({ language, code }: { language: string; code: string }) {
           {copied ? "복사됨" : "복사"}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-xs leading-5 text-slate-100">
+      <pre className="max-w-full overflow-x-auto p-3 font-mono text-xs leading-5 text-slate-100">
         <code>{code}</code>
       </pre>
     </div>
@@ -222,7 +230,7 @@ export function MarkdownContent({ content, className = "" }: MarkdownContentProp
   const blocks = parseBlocks(content);
 
   return (
-    <div className={`space-y-2 text-slate-800 ${className}`}>
+    <div className={`min-w-0 max-w-full space-y-2 break-words text-slate-800 ${className}`}>
       {blocks.map((block, idx) => {
         const key = `md-${idx}`;
         if (block.kind === "code") {

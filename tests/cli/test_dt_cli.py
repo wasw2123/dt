@@ -1279,3 +1279,121 @@ def test_cli_security_hardening_atomic_config_ask_boundary_and_multi_ctrl_c(
     assert any(p.endswith("/answer") for p in seen_paths)
     assert not any(p.endswith("/ask") for p in seen_paths)
     assert "체크포인트에 저장되었습니다" in res_study.output
+
+
+def test_cli_study_diff_command_markdown_render_and_config_path_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify `/diff` preview in `dt study`, Rich Markdown rendering, and `--config-path`."""
+    runner = CliRunner()
+    custom_cfg = tmp_path / "custom_dt.toml"
+    custom_cfg.write_text(
+        'api_url = "http://custom-config.local"\napi_token = "dt_live_custom_cfg_token_12345"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DT_API_URL", raising=False)
+    monkeypatch.delenv("DT_API_TOKEN", raising=False)
+    monkeypatch.delenv("DT_CONFIG_PATH", raising=False)
+
+    item_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    concept_id = uuid.uuid4()
+    now_iso = "2026-12-07T09:20:00Z"
+    captured_auth: list[tuple[str, str]] = []
+    seen_paths: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_auth.append((str(request.url.host), request.headers.get("Authorization", "")))
+        seen_paths.append(request.url.path)
+        if request.url.path == "/api/v1/queue":
+            return httpx.Response(
+                200,
+                json={"items": [], "pending_count": 0, "skipped_count": 0, "skipped_by_reason": {}},
+            )
+        if request.url.path == f"/api/v1/queue/{item_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": str(item_id),
+                    "source_type": "web_input",
+                    "repo_name": "web-paste",
+                    "commit_sha": None,
+                    "commit_message": "app/db_pool.py",
+                    "user_note": "커넥션 풀 점검",
+                    "queue_status": "in_progress",
+                    "priority_score": 100,
+                    "skip_reason": None,
+                    "extracted_concepts": [],
+                    "masking_report": {
+                        "original_file_count": 1,
+                        "kept_file_count": 1,
+                        "masked_secret_count": 0,
+                    },
+                    "sanitized_diff": "def fetch_user(conn, uid):\n    return conn.execute(uid)\n",
+                    "created_at": now_iso,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "session_id": str(session_id),
+                "ingested_item_id": str(item_id),
+                "status": "active",
+                "resumed": False,
+                "current_concept_index": 0,
+                "total_concepts": 1,
+                "target_concepts": [
+                    {
+                        "concept_id": str(concept_id),
+                        "slug": "db-connection-pool",
+                        "domain": "db-sql",
+                        "name": "커넥션 풀 경계",
+                        "current_status": "unknown",
+                    }
+                ],
+                "current_question": "커넥션 풀 크기 설계 기준은?",
+                "started_at": now_iso,
+                "completed_at": None,
+                "new_turns": [
+                    {
+                        "id": str(uuid.uuid4()),
+                        "concept_id": str(concept_id),
+                        "turn_index": 0,
+                        "turn_type": "question",
+                        "drilldown_level": 0,
+                        "content": "**`pool_size`**와 `max_overflow` 차이를 설명하세요.",
+                        "rubric_result": None,
+                        "citations": [],
+                        "created_at": now_iso,
+                    }
+                ],
+                "turns": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_handler)),
+    )
+
+    # 1) `--config-path` works directly on `dt list` without env vars or --token
+    res_list = runner.invoke(cli_main.app, ["list", "--config-path", str(custom_cfg)])
+    assert res_list.exit_code == 0, res_list.output
+    assert captured_auth[0] == ("custom-config.local", "Bearer dt_live_custom_cfg_token_12345")
+
+    # 2) `/diff` inside `dt study` fetches and renders masked diff + memo cleanly
+    inputs = iter(["/diff", "/quit"])
+    monkeypatch.setattr(cli_main, "_prompt_fn", lambda _msg: next(inputs))
+    res_study = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--config-path", str(custom_cfg)],
+    )
+    assert res_study.exit_code == 0, res_study.output
+    assert f"/api/v1/queue/{item_id}" in seen_paths
+    assert "커넥션 풀 점검" in res_study.output
+    assert "def fetch_user" in res_study.output
+    assert "pool_size" in res_study.output
+    # Markdown bold markers must be rendered rather than printed literally
+    assert "**`pool_size`**" not in res_study.output

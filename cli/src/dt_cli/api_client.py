@@ -52,6 +52,10 @@ class QueueItemSummary(BaseModel):
     created_at: datetime
 
 
+class QueueItemDetail(QueueItemSummary):
+    sanitized_diff: str = ""
+
+
 class QueueListResponse(BaseModel):
     items: list[QueueItemSummary]
     pending_count: int
@@ -296,6 +300,10 @@ class DTAPIClient:
             params={"status": status_filter, "limit": limit},
         )
         return QueueListResponse.model_validate(resp.json())
+
+    def get_queue_item_detail(self, ingested_item_id: uuid.UUID) -> QueueItemDetail:
+        resp = self._request("GET", f"/api/v1/queue/{ingested_item_id}")
+        return QueueItemDetail.model_validate(resp.json())
 
     def start_or_resume_session(self, ingested_item_id: uuid.UUID) -> SessionState:
         resp = self._request(

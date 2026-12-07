@@ -12,7 +12,12 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fenced_user_prompt
-from dt_backend.graph.nodes import _STYLE_RULES, _docs_to_citation_dicts, _format_docs_for_prompt
+from dt_backend.graph.nodes import (
+    _STYLE_RULES,
+    _docs_to_citation_dicts,
+    _format_docs_for_prompt,
+    strip_inline_chunk_uuids,
+)
 from dt_backend.graph.state import (
     CitationDocDict,
     CitationRef,
@@ -463,7 +468,7 @@ class StudySessionService:
             "concept_id": str(target_concept.id),
             "turn_type": "followup_qa",
             "drilldown_level": drilldown_level,
-            "content": resp.content.strip(),
+            "content": strip_inline_chunk_uuids(resp.content, docs),
             "rubric_result": {"question": sanitized_question},
             "citations": _docs_to_citation_dicts(docs),
             "token_usage": TokenUsageDict(
@@ -565,7 +570,7 @@ class StudySessionService:
             "concept_id": str(target_concept.id),
             "turn_type": "tradeoff_extra",
             "drilldown_level": 0,
-            "content": resp.content.strip(),
+            "content": strip_inline_chunk_uuids(resp.content, docs),
             "rubric_result": None,
             "citations": _docs_to_citation_dicts(docs),
             "token_usage": TokenUsageDict(

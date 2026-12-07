@@ -14,14 +14,35 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
   const [tokens, setTokens] = useState<ApiTokenSummary[]>([]);
   const [name, setName] = useState("");
   const [expiresDays, setExpiresDays] = useState("");
-  const [newlyIssuedToken, setNewlyIssuedToken] = useState<string | null>(null);
+  const [newlyIssuedToken, setNewlyIssuedToken] = useState<{
+    id: string;
+    token: string;
+  } | null>(null);
+  const [copiedNewToken, setCopiedNewToken] = useState(false);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) {
+      return;
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) {
       setNewlyIssuedToken(null);
+      setCopiedNewToken(false);
+      setConfirmRevokeId(null);
       setErrorMsg(null);
       return;
     }
@@ -73,7 +94,8 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
     setSubmitting(true);
     try {
       const created = await createApiToken(cleanedName, resolvedDays);
-      setNewlyIssuedToken(created.api_token);
+      setNewlyIssuedToken({ id: created.id, token: created.api_token });
+      setCopiedNewToken(false);
       setName("");
       setExpiresDays("");
       const refreshed = await listApiTokens();
@@ -86,13 +108,25 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
   }
 
   async function handleRevoke(tokenId: string) {
+    if (confirmRevokeId !== tokenId) {
+      setConfirmRevokeId(tokenId);
+      return;
+    }
     setErrorMsg(null);
+    setRevokingId(tokenId);
     try {
       await revokeApiToken(tokenId);
+      if (newlyIssuedToken?.id === tokenId) {
+        setNewlyIssuedToken(null);
+        setCopiedNewToken(false);
+      }
+      setConfirmRevokeId(null);
       const refreshed = await listApiTokens();
       setTokens(refreshed);
     } catch (err) {
       setErrorMsg(err instanceof DTClientError ? err.message : "토큰 폐기에 실패했습니다.");
+    } finally {
+      setRevokingId(null);
     }
   }
 
@@ -102,6 +136,11 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="Personal API Token 관리"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-slate-200 bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
@@ -137,18 +176,24 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
               </p>
               <div className="mt-2 flex items-center gap-2">
                 <code className="flex-1 overflow-x-auto rounded border border-emerald-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900">
-                  {newlyIssuedToken}
+                  {newlyIssuedToken.token}
                 </code>
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(newlyIssuedToken).catch(() => {
-                      setErrorMsg("클립보드 복사에 실패했습니다. 토큰을 직접 선택해 복사하세요.");
-                    });
+                    void navigator.clipboard
+                      .writeText(newlyIssuedToken.token)
+                      .then(() => {
+                        setCopiedNewToken(true);
+                        setTimeout(() => setCopiedNewToken(false), 2000);
+                      })
+                      .catch(() => {
+                        setErrorMsg("클립보드 복사에 실패했습니다. 토큰을 직접 선택해 복사하세요.");
+                      });
                   }}
                   className="shrink-0 cursor-pointer rounded bg-emerald-800 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
                 >
-                  복사
+                  {copiedNewToken ? "복사됨" : "복사"}
                 </button>
               </div>
             </div>
@@ -235,13 +280,33 @@ export function TokenManagerModal({ open, onClose }: TokenManagerModalProps) {
                         </p>
                       </div>
                       {!isRevoked && !tok.is_current && (
-                        <button
-                          type="button"
-                          onClick={() => void handleRevoke(tok.id)}
-                          className="cursor-pointer rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100"
-                        >
-                          폐기
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={revokingId === tok.id}
+                            onClick={() => void handleRevoke(tok.id)}
+                            className={`cursor-pointer rounded border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                              confirmRevokeId === tok.id
+                                ? "border-rose-500 bg-rose-600 text-white hover:bg-rose-700"
+                                : "border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                            }`}
+                          >
+                            {revokingId === tok.id
+                              ? "폐기 중..."
+                              : confirmRevokeId === tok.id
+                                ? "폐기 확인"
+                                : "폐기"}
+                          </button>
+                          {confirmRevokeId === tok.id && revokingId !== tok.id && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevokeId(null)}
+                              className="cursor-pointer rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                            >
+                              취소
+                            </button>
+                          )}
+                        </div>
                       )}
                     </li>
                   );

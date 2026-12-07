@@ -201,10 +201,10 @@ async def provision_demo_workspace(
             "CORS가 단순 form POST 요청 도착 자체를 막는다고 오해함.",
         ),
         "db-composite-index-column-order": (
-            "fail",
+            "partial",
             0,
             False,
-            1,
+            3,
             "등호(=) 필터 열을 선행하고 ORDER BY 열을 후행하는 B-tree 정렬 원리 보완 필요.",
         ),
         "rag-grounding-architecture": (
@@ -220,7 +220,10 @@ async def provision_demo_workspace(
         c.slug: c
         for c in (
             await db.scalars(
-                select(Concept).where(Concept.slug.in_(list(demo_mastery_presets.keys())))
+                select(Concept).where(
+                    Concept.owner_user_id.is_(None),
+                    Concept.slug.in_(list(demo_mastery_presets.keys())),
+                )
             )
         ).all()
     }
@@ -357,7 +360,7 @@ async def provision_demo_workspace(
                     "slug": idx_concept.slug,
                     "name": idx_concept.name,
                     "domain": idx_concept.domain,
-                    "mastery_status": "fail",
+                    "mastery_status": "partial",
                     "regression_detected": False,
                     "code_evidence": "migrations/004_orders_index.sql L4-L5",
                 }
@@ -369,8 +372,21 @@ async def provision_demo_workspace(
         await db.flush()
 
         sample_doc = await db.scalar(
-            select(DocChunk).where(DocChunk.domain == "db-sql").limit(1)
+            select(DocChunk)
+            .where(
+                DocChunk.domain == "db-sql",
+                DocChunk.section_title.ilike("%복합 인덱스%"),
+            )
+            .order_by(DocChunk.chunk_index.asc())
+            .limit(1)
         )
+        if sample_doc is None:
+            sample_doc = await db.scalar(
+                select(DocChunk)
+                .where(DocChunk.domain == "db-sql")
+                .order_by(DocChunk.section_title.asc(), DocChunk.chunk_index.asc())
+                .limit(1)
+            )
         citations_json: list[dict[str, object]] = (
             [
                 {

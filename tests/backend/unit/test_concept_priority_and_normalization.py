@@ -158,6 +158,28 @@ def test_manual_cli_with_note_never_skips_tiny_or_mastered_commits() -> None:
     assert cli_no_msg.queue_status == "pending"
     assert cli_no_msg.priority_score == 85
 
+    web_with_note = compute_priority_and_queue_decision(
+        source_type="web_input",
+        user_note="복합 인덱스 순서가 맞는지 확인",
+        diff_summary=tiny_summary,
+        normalized_concepts=[c_pass],
+        mastery_by_concept_id=mastery_map,
+        now=now,
+    )
+    assert web_with_note.queue_status == "pending"
+    assert web_with_note.priority_score == 100
+
+    web_blank_note = compute_priority_and_queue_decision(
+        source_type="web_input",
+        user_note="   ",
+        diff_summary=tiny_summary,
+        normalized_concepts=[c_pass],
+        mastery_by_concept_id=mastery_map,
+        now=now,
+    )
+    assert web_blank_note.queue_status == "pending"
+    assert web_blank_note.priority_score == 85
+
 
 def test_slug_and_domain_sanitization() -> None:
     assert sanitize_slug("DB Composite Index!! Order_1") == "db-composite-index-order-1"

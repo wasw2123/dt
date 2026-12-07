@@ -42,6 +42,13 @@ export default function HomePage() {
       is_demo: session.is_demo,
       expires_at: session.expires_at,
     });
+    if (session.is_demo) {
+      void getCurrentUser()
+        .then((fresh) => setUser(fresh))
+        .catch(() => {
+          // Non-fatal quota refresh failure
+        });
+    }
   }
 
   if (checkingAuth) {

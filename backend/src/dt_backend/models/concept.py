@@ -29,6 +29,20 @@ class Concept(Base):
     __tablename__ = "concepts"
     __table_args__ = (
         Index("ix_concepts_domain", "domain"),
+        Index("ix_concepts_owner_user_id", "owner_user_id"),
+        Index(
+            "uq_concepts_global_slug",
+            "slug",
+            unique=True,
+            postgresql_where=text("owner_user_id IS NULL"),
+        ),
+        Index(
+            "uq_concepts_owner_slug",
+            "owner_user_id",
+            "slug",
+            unique=True,
+            postgresql_where=text("owner_user_id IS NOT NULL"),
+        ),
         Index(
             "ix_concepts_embedding_hnsw",
             "embedding",
@@ -39,7 +53,10 @@ class Concept(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    slug: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    slug: Mapped[str] = mapped_column(String(120), nullable=False)
     domain: Mapped[str] = mapped_column(String(64), nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
