@@ -1279,3 +1279,253 @@ def test_cli_security_hardening_atomic_config_ask_boundary_and_multi_ctrl_c(
     assert any(p.endswith("/answer") for p in seen_paths)
     assert not any(p.endswith("/ask") for p in seen_paths)
     assert "체크포인트에 저장되었습니다" in res_study.output
+
+
+def test_cli_study_diff_command_markdown_render_and_config_path_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify `/diff` preview in `dt study`, Rich Markdown rendering, and `--config-path`."""
+    runner = CliRunner()
+    custom_cfg = tmp_path / "custom_dt.toml"
+    custom_cfg.write_text(
+        'api_url = "http://custom-config.local"\napi_token = "dt_live_custom_cfg_token_12345"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DT_API_URL", raising=False)
+    monkeypatch.delenv("DT_API_TOKEN", raising=False)
+    monkeypatch.delenv("DT_CONFIG_PATH", raising=False)
+
+    item_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    concept_id = uuid.uuid4()
+    now_iso = "2026-12-07T09:20:00Z"
+    captured_auth: list[tuple[str, str]] = []
+    seen_paths: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_auth.append((str(request.url.host), request.headers.get("Authorization", "")))
+        seen_paths.append(request.url.path)
+        if request.url.path == "/api/v1/queue":
+            return httpx.Response(
+                200,
+                json={"items": [], "pending_count": 0, "skipped_count": 0, "skipped_by_reason": {}},
+            )
+        if request.url.path == f"/api/v1/queue/{item_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": str(item_id),
+                    "source_type": "web_input",
+                    "repo_name": "web-paste",
+                    "commit_sha": None,
+                    "commit_message": "app/db_pool.py",
+                    "user_note": "커넥션 풀 점검",
+                    "queue_status": "in_progress",
+                    "priority_score": 100,
+                    "skip_reason": None,
+                    "extracted_concepts": [],
+                    "masking_report": {
+                        "original_file_count": 1,
+                        "kept_file_count": 1,
+                        "masked_secret_count": 0,
+                    },
+                    "sanitized_diff": "def fetch_user(conn, uid):\n    return conn.execute(uid)\n",
+                    "created_at": now_iso,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "session_id": str(session_id),
+                "ingested_item_id": str(item_id),
+                "status": "active",
+                "resumed": False,
+                "current_concept_index": 0,
+                "total_concepts": 1,
+                "target_concepts": [
+                    {
+                        "concept_id": str(concept_id),
+                        "slug": "db-connection-pool",
+                        "domain": "db-sql",
+                        "name": "커넥션 풀 경계",
+                        "current_status": "unknown",
+                    }
+                ],
+                "current_question": "커넥션 풀 크기 설계 기준은?",
+                "started_at": now_iso,
+                "completed_at": None,
+                "new_turns": [
+                    {
+                        "id": str(uuid.uuid4()),
+                        "concept_id": str(concept_id),
+                        "turn_index": 0,
+                        "turn_type": "question",
+                        "drilldown_level": 0,
+                        "content": "**`pool_size`**와 `max_overflow` 차이를 설명하세요.",
+                        "rubric_result": None,
+                        "citations": [],
+                        "created_at": now_iso,
+                    }
+                ],
+                "turns": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_handler)),
+    )
+
+    # 1) `--config-path` works directly on `dt list` without env vars or --token
+    res_list = runner.invoke(cli_main.app, ["list", "--config-path", str(custom_cfg)])
+    assert res_list.exit_code == 0, res_list.output
+    assert captured_auth[0] == ("custom-config.local", "Bearer dt_live_custom_cfg_token_12345")
+
+    # 2) `/diff` inside `dt study` fetches and renders masked diff + memo cleanly
+    inputs = iter(["/diff", "/quit"])
+    monkeypatch.setattr(cli_main, "_prompt_fn", lambda _msg: next(inputs))
+    res_study = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--config-path", str(custom_cfg)],
+    )
+    assert res_study.exit_code == 0, res_study.output
+    assert f"/api/v1/queue/{item_id}" in seen_paths
+    assert "커넥션 풀 점검" in res_study.output
+    assert "def fetch_user" in res_study.output
+    assert "pool_size" in res_study.output
+    # Markdown bold markers must be rendered rather than printed literally
+    assert "**`pool_size`**" not in res_study.output
+
+
+def test_cli_security_ansi_osc_stripping_diff_error_recovery_and_strict_config_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Audit regressions for H3 (ANSI/OSC 52 strip), H6 (/diff error recovery), M2, and L5."""
+    from rich.console import Console
+
+    from dt_cli.api_client import QueueItemDetail
+    from dt_cli.renderer import render_diff_preview, sanitize_terminal_text
+
+    runner = CliRunner()
+
+    # H3: OSC 52 clipboard sequence & CSI hijack sequences must be stripped completely
+    evil = "safe \x1b]52;c;YWJj\x1b\\ mid \x1b[2J\x1b[31mred\x1b[0m end\x07"
+    cleaned = sanitize_terminal_text(evil)
+    assert "\x1b" not in cleaned
+    assert "\x07" not in cleaned
+    assert "52;c;" not in cleaned
+    assert cleaned == "safe  mid red end"
+
+    # L5 + H3: render_diff_preview preserves line-1 indentation, strips OSC 52, caps >80 lines
+    long_lines = ["    def indented_first():", "        return '\x1b]52;c;evil\x1b\\'"]
+    long_lines.extend([f"    x_{i} = {i}" for i in range(90)])
+    detail_obj = QueueItemDetail.model_validate(
+        {
+            "id": str(uuid.uuid4()),
+            "source_type": "web_input",
+            "repo_name": "web-paste",
+            "commit_message": "app/query.sql\nINJECTED_LINE",
+            "user_note": "메모 \x1b]52;c;note\x1b\\",
+            "queue_status": "pending",
+            "priority_score": 100,
+            "masking_report": {"original_file_count": 1, "kept_file_count": 1},
+            "sanitized_diff": "\n".join(long_lines),
+            "created_at": "2026-12-07T10:00:00Z",
+        }
+    )
+    rec_console = Console(record=True, width=120, force_terminal=False)
+    render_diff_preview(rec_console, detail_obj)
+    exported = rec_console.export_text()
+    assert "\x1b]52;" not in exported
+    assert "    def indented_first():" in exported
+    assert "상위 80줄 표시됨" in exported
+
+    # M2: explicit missing or directory --config-path fails loudly instead of silent fallback
+    missing_cfg = tmp_path / "does_not_exist.toml"
+    res_missing = runner.invoke(cli_main.app, ["list", "--config-path", str(missing_cfg)])
+    assert res_missing.exit_code == 1
+    assert "찾을 수 없습니다" in res_missing.output
+
+    res_dir = runner.invoke(cli_main.app, ["list", "--config-path", str(tmp_path)])
+    assert res_dir.exit_code == 1
+    assert "디렉터리입니다" in res_dir.output
+
+    # M2: `dt init` honors DT_CONFIG_PATH when --config-path is omitted
+    env_cfg = tmp_path / "env_init.toml"
+    monkeypatch.setenv("DT_CONFIG_PATH", str(env_cfg))
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(
+            cfg,
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "id": str(uuid.uuid4()),
+                        "email": "init-env@example.com",
+                        "auth_provider": "local",
+                        "is_demo": False,
+                    },
+                )
+            ),
+        ),
+    )
+    res_env_init = runner.invoke(
+        cli_main.app,
+        ["init", "--api-url", "http://env.local", "--token", "dt_live_env_init_token_12345"],
+    )
+    assert res_env_init.exit_code == 0, res_env_init.output
+    assert env_cfg.is_file()
+
+    # H6: /diff 500 error inside `dt study` prints error and keeps session alive until /quit
+    item_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    concept_id = uuid.uuid4()
+
+    def _diff_error_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/api/v1/queue/{item_id}":
+            return httpx.Response(500, json={"detail": "transient diff error"})
+        return httpx.Response(
+            200,
+            json={
+                "session_id": str(session_id),
+                "ingested_item_id": str(item_id),
+                "status": "active",
+                "resumed": False,
+                "current_concept_index": 0,
+                "total_concepts": 1,
+                "target_concepts": [
+                    {
+                        "concept_id": str(concept_id),
+                        "slug": "db-connection-pool",
+                        "domain": "db-sql",
+                        "name": "커넥션 풀",
+                        "current_status": "unknown",
+                    }
+                ],
+                "current_question": "질문?",
+                "started_at": "2026-12-07T10:00:00Z",
+                "completed_at": None,
+                "new_turns": [],
+                "turns": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        cli_main,
+        "_client_factory",
+        lambda cfg: DTAPIClient(cfg, transport=httpx.MockTransport(_diff_error_handler)),
+    )
+    inputs = iter(["/diff", "/quit"])
+    monkeypatch.setattr(cli_main, "_prompt_fn", lambda _msg: next(inputs))
+    res_recover = runner.invoke(
+        cli_main.app,
+        ["study", str(item_id), "--api-url", "http://test", "--token", "dt_live_tok"],
+    )
+    assert res_recover.exit_code == 0, res_recover.output
+    assert "불러오지 못했습니다" in res_recover.output
+    assert "체크포인트에 저장되었습니다" in res_recover.output

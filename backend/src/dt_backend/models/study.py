@@ -147,7 +147,7 @@ class StudyTurn(Base):
         UUID(as_uuid=True), ForeignKey("study_sessions.id", ondelete="CASCADE"), nullable=False
     )
     concept_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("concepts.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("concepts.id", ondelete="CASCADE"), nullable=False
     )
     turn_index: Mapped[int] = mapped_column(Integer, nullable=False)
     turn_type: Mapped[str] = mapped_column(String(32), nullable=False)

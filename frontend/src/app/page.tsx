@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AuthGate } from "@/components/AuthGate";
 import { DashboardView } from "@/components/DashboardView";
 import { getCurrentUser } from "@/lib/api";
@@ -9,40 +9,80 @@ import type { AuthSessionResponse, CurrentUser } from "@/lib/types";
 export default function HomePage() {
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const authGenRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let cancelled = false;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const gen = ++authGenRef.current;
     getCurrentUser()
       .then((current) => {
-        if (!cancelled) {
+        if (mountedRef.current && authGenRef.current === gen) {
           setUser(current);
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (mountedRef.current && authGenRef.current === gen) {
           setUser(null);
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (mountedRef.current && authGenRef.current === gen) {
           setCheckingAuth(false);
         }
       });
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
-  function handleAuthenticated(session: AuthSessionResponse) {
-    setUser({
-      id: session.user_id,
-      email: session.email,
-      auth_provider: session.auth_provider,
-      external_sub: null,
-      is_demo: session.is_demo,
-      expires_at: session.expires_at,
-    });
-  }
+  const refreshCurrentUser = useCallback((expectedUserId?: string) => {
+    const gen = authGenRef.current;
+    void getCurrentUser()
+      .then((fresh) => {
+        if (!mountedRef.current || authGenRef.current !== gen) {
+          return;
+        }
+        setUser((prev) => {
+          if (!prev || !fresh) {
+            return prev;
+          }
+          if (expectedUserId && prev.id !== expectedUserId) {
+            return prev;
+          }
+          return prev.id === fresh.id ? fresh : prev;
+        });
+      })
+      .catch(() => {
+        // Non-fatal quota refresh failure
+      });
+  }, []);
+
+  const handleAuthenticated = useCallback(
+    (session: AuthSessionResponse) => {
+      authGenRef.current += 1;
+      setUser({
+        id: session.user_id,
+        email: session.email,
+        auth_provider: session.auth_provider,
+        external_sub: null,
+        is_demo: session.is_demo,
+        expires_at: session.expires_at,
+      });
+      if (session.is_demo) {
+        refreshCurrentUser(session.user_id);
+      }
+    },
+    [refreshCurrentUser],
+  );
+
+  const handleLoggedOut = useCallback(() => {
+    authGenRef.current += 1;
+    setUser(null);
+  }, []);
 
   if (checkingAuth) {
     return (
@@ -56,5 +96,11 @@ export default function HomePage() {
     return <AuthGate onAuthenticated={handleAuthenticated} />;
   }
 
-  return <DashboardView user={user} onLoggedOut={() => setUser(null)} />;
+  return (
+    <DashboardView
+      user={user}
+      onLoggedOut={handleLoggedOut}
+      onRefreshUser={refreshCurrentUser}
+    />
+  );
 }

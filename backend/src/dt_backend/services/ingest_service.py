@@ -1,11 +1,13 @@
 """Ingestion service: 2nd-layer masking, idempotency, caching, concept normalization, and queue."""
 
 import hashlib
+import re
 import uuid
 from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -42,6 +44,47 @@ from dt_shared.schemas import (
 
 class IngestValidationError(ValueError):
     """Raised when an ingest request contains no analyzable code after masking/filtering."""
+
+
+_SUFFIX_LANGUAGE_MAP: dict[str, str] = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".sql": "sql",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".sh": "bash",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".json": "json",
+    ".toml": "toml",
+}
+
+
+_UNIFIED_DIFF_HEADER_RE = re.compile(r"^diff --git a/.+ b/.+$", re.MULTILINE)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _sanitize_label_text(raw: str | None, *, max_len: int = 200) -> str | None:
+    if not raw:
+        return None
+    cleaned = _CONTROL_CHARS_RE.sub("", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    masked, _ = mask_secrets_in_text(cleaned)
+    return masked[:max_len]
+
+
+def _infer_snippet_language(file_path: str) -> str:
+    p = PurePosixPath(file_path.replace("\\", "/"))
+    if p.name.lower() == "dockerfile":
+        return "dockerfile"
+    return _SUFFIX_LANGUAGE_MAP.get(p.suffix.lower(), "text")
 
 
 def _compute_analysis_cache_key(sanitized_text: str, user_note: str | None) -> str:
@@ -183,10 +226,17 @@ class IngestService:
         *,
         source_type: Literal["cli_code", "web_input"] = "cli_code",
     ) -> IngestResponse:
-        is_unified_diff = "diff --git " in req.diff_or_code_text
+        is_unified_diff = bool(_UNIFIED_DIFF_HEADER_RE.search(req.diff_or_code_text))
         target_path = None
+        commit_label: str | None = None
         if req.target_spec:
-            target_path = req.target_spec.split(":", 1)[0].strip()
+            cleaned_spec = _CONTROL_CHARS_RE.sub("", req.target_spec).strip()
+            target_path = cleaned_spec.split(":", 1)[0].strip()
+            if target_path and is_excluded_path(target_path):
+                raise IngestValidationError(
+                    "제외 파일(.env·키·락파일) 또는 허용되지 않은 경로는 수집할 수 없습니다."
+                )
+            commit_label = _sanitize_label_text(cleaned_spec, max_len=200)
         return await self._ingest(
             db=db,
             llm=llm,
@@ -198,7 +248,7 @@ class IngestService:
             target_file_path=target_path,
             repo_name=req.repo_name,
             commit_sha=None,
-            commit_message=None,
+            commit_message=commit_label,
             user_note=req.user_note,
             file_contexts=req.file_contexts,
         )
@@ -268,6 +318,30 @@ class IngestService:
                 update={"masked_secret_count": total_masked}
             )
 
+        if (
+            is_raw_code_only
+            and target_file_path
+            and sanitized_text.strip()
+            and not sanitized_contexts
+        ):
+            norm_path = target_file_path.strip().replace("\\", "/")
+            while norm_path.startswith("./"):
+                norm_path = norm_path.removeprefix("./")
+            norm_path = norm_path.strip("/")
+            if norm_path and norm_path != "." and not is_excluded_path(norm_path):
+                snippet_content = sanitized_text[:4000]
+                line_total = max(1, len(snippet_content.splitlines()))
+                sanitized_contexts = [
+                    FileContextSnippet(
+                        file_path=norm_path,
+                        start_line=1,
+                        end_line=line_total,
+                        symbol_name=None,
+                        language=_infer_snippet_language(norm_path),
+                        content=snippet_content,
+                    )
+                ]
+
         if not sanitized_text.strip():
             if source_type == "webhook":
                 skipped_item = IngestedItem(
@@ -332,7 +406,7 @@ class IngestService:
                 commit_message=commit_message,
             )
             normalized = await self._extractor.normalize_candidates(
-                db, llm, embedder, candidates
+                db, llm, embedder, candidates, owner_user_id=user.id
             )
 
         # 5. Match against user's mastery DB and apply PRD 4.1/4.2 priority & regression rules
@@ -426,14 +500,25 @@ class IngestService:
         concept_ids = [uuid.UUID(e["concept_id"]) for e in cached_item.extracted_concepts]
         concepts_by_id = {
             c.id: c
-            for c in (await db.scalars(select(Concept).where(Concept.id.in_(concept_ids)))).all()
+            for c in (
+                await db.scalars(
+                    select(Concept).where(
+                        Concept.id.in_(concept_ids),
+                        or_(
+                            Concept.owner_user_id.is_(None),
+                            Concept.owner_user_id == user_id,
+                        ),
+                    )
+                )
+            ).all()
         }
         reconstructed: list[NormalizedConcept] = []
         for entry in cached_item.extracted_concepts:
             cid = uuid.UUID(entry["concept_id"])
             c_row = concepts_by_id.get(cid)
             if c_row is None:
-                continue
+                # Invalidate partial cache hit if any cached concept was deleted or is inaccessible
+                return None
             reconstructed.append(
                 NormalizedConcept(
                     concept_id=c_row.id,

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { DiffViewer } from "@/components/DiffViewer";
-import { MarkdownContent } from "@/components/MarkdownContent";
+import { InlineMarkdown, MarkdownContent } from "@/components/MarkdownContent";
 import { StatusBadge } from "@/components/StatusBadge";
 import {
   abandonStudySession,
@@ -28,17 +28,17 @@ const TURN_STYLE: Record<
   { title: string; cardClass: string; badgeClass: string }
 > = {
   brief_explain: {
-    title: "핵심 원리 요약 (brief_explain)",
+    title: "핵심 원리 요약",
     cardClass: "border-cyan-200 bg-cyan-50/40",
     badgeClass: "bg-cyan-100 text-cyan-900",
   },
   question: {
-    title: "확인 질문 (question)",
+    title: "확인 질문",
     cardClass: "border-slate-300 bg-white",
     badgeClass: "bg-slate-900 text-white",
   },
   grade_feedback: {
-    title: "채점 피드백 (grade_feedback)",
+    title: "채점 피드백",
     cardClass: "border-slate-200 bg-slate-50",
     badgeClass: "bg-slate-200 text-slate-800",
   },
@@ -53,7 +53,7 @@ const TURN_STYLE: Record<
     badgeClass: "bg-rose-100 text-rose-900",
   },
   tradeoff_extra: {
-    title: "실무 트레이드오프 보충 (tradeoff_extra)",
+    title: "실무 트레이드오프 보충",
     cardClass: "border-sky-200 bg-sky-50/40",
     badgeClass: "bg-sky-100 text-sky-900",
   },
@@ -96,6 +96,7 @@ export default function StudySessionPage() {
   const [rateLimitedInfo, setRateLimitedInfo] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const prevTurnCountRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
@@ -148,14 +149,31 @@ export default function StudySessionPage() {
 
   useEffect(() => {
     let cancelled = false;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    prevTurnCountRef.current = 0;
+    setItem(null);
+    setSession(null);
+    setSessionMetrics(null);
+    setConfirmAbandon(false);
+    setAnswer("");
+    setStreamingDraft(null);
+    setStreamingStage(null);
     void loadStudySession(() => cancelled);
     return () => {
       cancelled = true;
+      streamAbortRef.current?.abort();
     };
   }, [loadStudySession]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const curCount = session?.turns.length ?? 0;
+    const grewAfterLoad = prevTurnCountRef.current > 0 && curCount > prevTurnCountRef.current;
+    prevTurnCountRef.current = curCount;
+
+    if (streamingStage !== null || streamingDraft !== null || grewAfterLoad) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
   }, [session?.turns.length, streamingStage, streamingDraft?.text]);
 
   useEffect(() => {
@@ -378,7 +396,7 @@ export default function StudySessionPage() {
     return (
       <article
         key={turn.id}
-        className={`rounded-xl border p-4 text-sm leading-6 shadow-2xs ${style.cardClass}`}
+        className={`min-w-0 rounded-xl border p-4 text-sm leading-6 shadow-2xs ${style.cardClass}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -400,7 +418,10 @@ export default function StudySessionPage() {
         {turn.turn_type === "followup_qa" && turn.rubric_result?.question && (
           <div className="mt-3 rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-slate-800">
             <span className="font-semibold text-emerald-900">질문: </span>
-            <span className="whitespace-pre-wrap">{turn.rubric_result.question}</span>
+            <InlineMarkdown
+              content={turn.rubric_result.question}
+              className="whitespace-pre-wrap break-words"
+            />
           </div>
         )}
 
@@ -426,21 +447,21 @@ export default function StudySessionPage() {
         {turn.turn_type === "grade_feedback" && turn.rubric_result && (
           <div className="mt-3 space-y-1.5 rounded-lg border border-slate-200 bg-white p-3 text-xs">
             {turn.rubric_result.matched_points && turn.rubric_result.matched_points.length > 0 && (
-              <p className="text-emerald-800">
+              <p className="break-words text-emerald-800">
                 <span className="font-semibold">정확히 설명한 요소: </span>
-                {turn.rubric_result.matched_points.join("; ")}
+                <InlineMarkdown content={turn.rubric_result.matched_points.join("; ")} />
               </p>
             )}
             {turn.rubric_result.missing_points && turn.rubric_result.missing_points.length > 0 && (
-              <p className="text-amber-800">
+              <p className="break-words text-amber-800">
                 <span className="font-semibold">누락된 요소: </span>
-                {turn.rubric_result.missing_points.join("; ")}
+                <InlineMarkdown content={turn.rubric_result.missing_points.join("; ")} />
               </p>
             )}
             {turn.rubric_result.misconceptions && turn.rubric_result.misconceptions.length > 0 && (
-              <p className="text-rose-800">
+              <p className="break-words text-rose-800">
                 <span className="font-semibold">오개념: </span>
-                {turn.rubric_result.misconceptions.join("; ")}
+                <InlineMarkdown content={turn.rubric_result.misconceptions.join("; ")} />
               </p>
             )}
             {turn.rubric_result.citations_unverified && (
@@ -494,17 +515,17 @@ export default function StudySessionPage() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50">
+    <div className="flex min-h-screen flex-col overflow-x-clip bg-slate-50">
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-6 py-3">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
             <Link
               href="/"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="shrink-0 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               ← 대시보드로 돌아가기
             </Link>
-            <h1 className="text-sm font-bold text-slate-900">
+            <h1 className="min-w-0 truncate text-sm font-bold text-slate-900">
               {item?.user_note || item?.commit_message || "적응형 2단계 심화 학습 세션"}
             </h1>
           </div>
@@ -517,35 +538,47 @@ export default function StudySessionPage() {
               {session.target_concepts.map((c) => (
                 <span
                   key={c.concept_id}
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs"
+                  title={c.name}
+                  className="inline-flex max-w-full items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs"
                 >
                   <StatusBadge status={c.current_status} compact />
-                  <span className="max-w-44 truncate text-slate-700">{c.name}</span>
+                  <span className="max-w-56 truncate text-slate-700 sm:max-w-xs">{c.name}</span>
                 </span>
               ))}
               {session.status === "active" && (
-                <button
-                  type="button"
-                  disabled={abandoning || streamingStage !== null}
-                  onClick={() => void handleAbandonSession()}
-                  onBlur={() => setConfirmAbandon(false)}
-                  className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition disabled:opacity-50 ${
-                    confirmAbandon
-                      ? "border-rose-400 bg-rose-600 text-white hover:bg-rose-700"
-                      : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"
-                  }`}
-                >
-                  {abandoning ? "중단 중..." : confirmAbandon ? "세션 포기 확인" : "세션 중단"}
-                </button>
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={abandoning || streamingStage !== null}
+                    onClick={() => void handleAbandonSession()}
+                    title="세션을 포기해도 항목은 삭제되지 않고 대기열(pending)로 복원됩니다."
+                    className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                      confirmAbandon
+                        ? "border-rose-400 bg-rose-600 text-white hover:bg-rose-700"
+                        : "border-slate-300 bg-white text-slate-600 hover:bg-slate-50"
+                    }`}
+                  >
+                    {abandoning ? "중단 중..." : confirmAbandon ? "세션 포기 확인" : "세션 중단"}
+                  </button>
+                  {confirmAbandon && !abandoning && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmAbandon(false)}
+                      className="cursor-pointer rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      취소
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
         </div>
       </header>
 
-      <main className="mx-auto grid w-full max-w-7xl flex-1 gap-6 px-6 py-5 lg:grid-cols-12">
+      <main className="mx-auto grid w-full max-w-7xl flex-1 gap-6 px-4 py-5 sm:px-6 lg:grid-cols-12">
         {/* Left Pane: Diff & AST Function Context Viewer */}
-        <div className="lg:col-span-5 lg:h-[calc(100vh-110px)] lg:sticky lg:top-20">
+        <div className="min-w-0 lg:col-span-5 lg:self-start lg:sticky lg:top-20">
           {item ? (
             <DiffViewer
               item={item}
@@ -560,8 +593,8 @@ export default function StudySessionPage() {
         </div>
 
         {/* Right Pane: SSE Adaptive Study Session */}
-        <section className="flex flex-col rounded-xl border border-slate-200 bg-white shadow-2xs lg:col-span-7">
-          <div className="flex-1 space-y-4 overflow-y-auto p-5">
+        <section className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white shadow-2xs lg:col-span-7">
+          <div className="min-w-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
             {loadingInit && (
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-6 text-center text-sm text-slate-600">
                 하이브리드 RAG 공식 문서 검색 및 학습 세션을 준비하고 있습니다...
@@ -650,7 +683,7 @@ export default function StudySessionPage() {
                     </span>
                   ))}
                 </div>
-                {sessionMetrics && sessionMetrics.llm_calls > 0 && (
+                {sessionMetrics && sessionMetrics.llm_calls > 0 ? (
                   <div className="mt-3 rounded-lg border border-emerald-200/80 bg-white p-3 text-xs text-slate-700">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
                       <span className="font-semibold text-slate-900">세션 관측성 요약</span>
@@ -668,13 +701,20 @@ export default function StudySessionPage() {
                             key={st.turn_type}
                             className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5"
                           >
-                            {st.turn_type}: {st.total_tokens} tok ·{" "}
+                            {TURN_STYLE[st.turn_type]?.title ?? st.turn_type}: {st.total_tokens} tok
+                            {" · "}
                             {(st.avg_latency_ms / 1000).toFixed(1)}s
                           </span>
                         ))}
                       </div>
                     )}
                   </div>
+                ) : (
+                  sessionMetrics && (
+                    <p className="mt-3 font-mono text-[11px] text-emerald-800">
+                      사전 생성된 미리보기 세션 (실시간 LLM 호출 0회)
+                    </p>
+                  )
                 )}
                 <div className="mt-4">
                   <Link
@@ -703,9 +743,23 @@ export default function StudySessionPage() {
               className="border-t border-slate-200 bg-slate-50/70 p-4"
             >
               <label htmlFor="study-answer" className="block text-xs font-semibold text-slate-700">
-                {session.status === "completed"
-                  ? "추가 자유 질문 (/ask — 이해도·채점 변경 없음, Cmd/Ctrl + Enter)"
-                  : "답변 또는 자유 질문 입력 (Cmd/Ctrl + Enter로 제출, `/ask ` 접두사는 채점 없이 질문)"}
+                {session.status === "completed" ? (
+                  <>
+                    추가 자유 질문 (
+                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">
+                      /ask
+                    </code>{" "}
+                    — 이해도·채점 변경 없음, Cmd/Ctrl + Enter)
+                  </>
+                ) : (
+                  <>
+                    답변 또는 자유 질문 입력 (Cmd/Ctrl + Enter로 제출,{" "}
+                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">
+                      /ask
+                    </code>{" "}
+                    접두사는 채점 없이 질문)
+                  </>
+                )}
               </label>
               <textarea
                 id="study-answer"

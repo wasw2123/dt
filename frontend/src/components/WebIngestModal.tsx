@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { DTClientError, ingestWebInput, listCuratedSamples } from "@/lib/api";
 import type { CuratedSampleDiff, IngestResponse } from "@/lib/types";
 
@@ -15,16 +15,33 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
   const router = useRouter();
   const [tab, setTab] = useState<"sample" | "github" | "paste">("sample");
   const [samples, setSamples] = useState<CuratedSampleDiff[]>([]);
+  const samplesRef = useRef<CuratedSampleDiff[]>([]);
   const [selectedSampleId, setSelectedSampleId] = useState<string>("");
   const [githubUrl, setGithubUrl] = useState("");
   const [fileName, setFileName] = useState("snippet.py");
   const [rawText, setRawText] = useState("");
   const [userNote, setUserNote] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingMode, setSubmittingMode] = useState<"study" | "queue" | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const submitting = submittingMode !== null;
 
   useEffect(() => {
     if (!open) {
+      setErrorMsg(null);
+      return;
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !submitting) {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [open, submitting, onClose]);
+
+  useEffect(() => {
+    if (!open) {
+      setErrorMsg(null);
       return;
     }
     let cancelled = false;
@@ -34,6 +51,7 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
           return;
         }
         setSamples(list);
+        samplesRef.current = list;
         if (list.length > 0) {
           setSelectedSampleId((prev) => prev || list[0]?.sample_id || "");
         }
@@ -50,10 +68,30 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
     return null;
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function resetForm() {
+    setTab("sample");
+    setSelectedSampleId(samplesRef.current[0]?.sample_id || "");
+    setGithubUrl("");
+    setFileName("snippet.py");
+    setRawText("");
+    setUserNote("");
     setErrorMsg(null);
-    setSubmitting(true);
+  }
+
+  async function runIngest(mode: "study" | "queue") {
+    if (submitting) {
+      return;
+    }
+    if (tab === "github" && !githubUrl.trim()) {
+      setErrorMsg("공개 GitHub 커밋 URL을 입력하세요.");
+      return;
+    }
+    if (tab === "paste" && !rawText.trim()) {
+      setErrorMsg("분석할 코드 또는 unified diff를 입력하세요.");
+      return;
+    }
+    setErrorMsg(null);
+    setSubmittingMode(mode);
     try {
       const resp =
         tab === "sample"
@@ -72,9 +110,10 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
                 user_note: userNote.trim() || undefined,
               });
 
+      resetForm();
       onIngested(resp);
       onClose();
-      if (resp.queue_status !== "skipped") {
+      if (mode === "study" && resp.queue_status !== "skipped") {
         router.push(`/study/${resp.ingested_item_id}`);
       }
     } catch (err) {
@@ -88,8 +127,13 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
         setErrorMsg("코드 수집 처리 중 오류가 발생했습니다.");
       }
     } finally {
-      setSubmitting(false);
+      setSubmittingMode(null);
     }
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void runIngest("study");
   }
 
   return (
@@ -98,21 +142,27 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
       role="dialog"
       aria-modal="true"
       aria-label="코드 또는 커밋 직접 추가"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) {
+          onClose();
+        }
+      }}
     >
       <div className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
           <h2 className="text-base font-semibold text-slate-900">코드 · 커밋 직접 등록</h2>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+            className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             닫기
           </button>
         </div>
 
         <div className="border-b border-slate-200 px-6 pt-3">
-          <div className="flex gap-4 text-sm">
+          <div className="flex gap-4 text-sm" role="tablist" aria-label="코드 입력 방식">
             {(
               [
                 ["sample", "샘플 diff 선택"],
@@ -123,6 +173,8 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
               <button
                 key={key}
                 type="button"
+                role="tab"
+                aria-selected={tab === key}
                 onClick={() => {
                   setTab(key);
                   setErrorMsg(null);
@@ -254,20 +306,29 @@ export function WebIngestModal({ open, onClose, onIngested }: WebIngestModalProp
             />
           </div>
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="cursor-pointer rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="cursor-pointer rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               취소
+            </button>
+            <button
+              type="button"
+              disabled={submitting || (tab === "sample" && !selectedSampleId)}
+              onClick={() => void runIngest("queue")}
+              className="cursor-pointer rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {submittingMode === "queue" ? "대기열 등록 중..." : "대기열에만 추가"}
             </button>
             <button
               type="submit"
               disabled={submitting || (tab === "sample" && !selectedSampleId)}
               className="cursor-pointer rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {submitting ? "분석 · 개념 추출 중..." : "등록 후 학습 시작"}
+              {submittingMode === "study" ? "분석 · 개념 추출 중..." : "등록 후 학습 시작"}
             </button>
           </div>
         </form>

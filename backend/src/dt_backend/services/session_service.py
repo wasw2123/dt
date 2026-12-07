@@ -1,18 +1,26 @@
 """StudySessionService orchestrating LangGraph sessions, row locks, turns, and mastery updates."""
 
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fenced_user_prompt
-from dt_backend.graph.nodes import _STYLE_RULES, _docs_to_citation_dicts, _format_docs_for_prompt
+from dt_backend.graph.nodes import (
+    _STYLE_RULES,
+    InlineChunkUUIDStreamFilter,
+    _docs_to_citation_dicts,
+    _format_docs_for_prompt,
+    strip_inline_chunk_uuids,
+)
 from dt_backend.graph.state import (
     CitationDocDict,
     CitationRef,
@@ -133,6 +141,10 @@ def _is_lock_not_available(exc: DBAPIError) -> bool:
         return True
     orig_name = type(orig).__name__
     return "LockNotAvailable" in orig_name or "could not obtain lock" in str(orig).lower()
+
+
+def _concept_visible_clause(user_id: uuid.UUID) -> ColumnElement[bool]:
+    return or_(Concept.owner_user_id.is_(None), Concept.owner_user_id == user_id)
 
 
 def _normalize_mastery_status(raw: str | None) -> MasteryStatusLiteral:
@@ -455,6 +467,7 @@ class StudySessionService:
             tier="light",
             temperature=0.2,
             max_tokens=1200,
+            docs=docs,
         )
 
         next_turn_index = (existing_turns[-1].turn_index + 1) if existing_turns else 0
@@ -463,7 +476,7 @@ class StudySessionService:
             "concept_id": str(target_concept.id),
             "turn_type": "followup_qa",
             "drilldown_level": drilldown_level,
-            "content": resp.content.strip(),
+            "content": strip_inline_chunk_uuids(resp.content, docs),
             "rubric_result": {"question": sanitized_question},
             "citations": _docs_to_citation_dicts(docs),
             "token_usage": TokenUsageDict(
@@ -558,6 +571,7 @@ class StudySessionService:
             tier="strong",
             temperature=0.2,
             max_tokens=1600,
+            docs=docs,
         )
 
         next_turn_index = (existing_turns[-1].turn_index + 1) if existing_turns else 0
@@ -565,7 +579,7 @@ class StudySessionService:
             "concept_id": str(target_concept.id),
             "turn_type": "tradeoff_extra",
             "drilldown_level": 0,
-            "content": resp.content.strip(),
+            "content": strip_inline_chunk_uuids(resp.content, docs),
             "rubric_result": None,
             "citations": _docs_to_citation_dicts(docs),
             "token_usage": TokenUsageDict(
@@ -664,7 +678,12 @@ class StudySessionService:
             idx = min(session.current_concept_index, len(target_ids) - 1)
             chosen_cid = target_ids[idx]
 
-        concept = await db.scalar(select(Concept).where(Concept.id == chosen_cid))
+        concept = await db.scalar(
+            select(Concept).where(
+                Concept.id == chosen_cid,
+                _concept_visible_clause(user_id),
+            )
+        )
         if concept is None:
             raise SessionNotFoundError("해당 학습 개념을 찾을 수 없습니다.")
 
@@ -726,6 +745,7 @@ class StudySessionService:
         tier: Literal["light", "strong"],
         temperature: float,
         max_tokens: int,
+        docs: Sequence[CitationDocDict] = (),
     ) -> LLMResponse:
         if not is_stream_active():
             return await llm.complete(
@@ -736,17 +756,21 @@ class StudySessionService:
                 max_tokens=max_tokens,
             )
 
-        async def _on_delta(chunk: str) -> None:
-            await emit_stream_event(
-                "delta",
-                {
-                    "turn_type": turn_type,
-                    "concept_id": concept_id,
-                    "chunk": chunk,
-                },
-            )
+        uuid_filter = InlineChunkUUIDStreamFilter(docs)
 
-        return await llm.stream_complete(
+        async def _on_delta(chunk: str) -> None:
+            visible = uuid_filter.feed(chunk)
+            if visible:
+                await emit_stream_event(
+                    "delta",
+                    {
+                        "turn_type": turn_type,
+                        "concept_id": concept_id,
+                        "chunk": visible,
+                    },
+                )
+
+        resp = await llm.stream_complete(
             system_prompt,
             user_prompt,
             tier=tier,
@@ -754,6 +778,17 @@ class StudySessionService:
             max_tokens=max_tokens,
             on_delta=_on_delta,
         )
+        trailing = uuid_filter.flush()
+        if trailing:
+            await emit_stream_event(
+                "delta",
+                {
+                    "turn_type": turn_type,
+                    "concept_id": concept_id,
+                    "chunk": trailing,
+                },
+            )
+        return resp
 
     async def _resume_session(
         self,
@@ -909,7 +944,14 @@ class StudySessionService:
 
         concept_rows = {
             c.id: c
-            for c in (await db.scalars(select(Concept).where(Concept.id.in_(concept_ids)))).all()
+            for c in (
+                await db.scalars(
+                    select(Concept).where(
+                        Concept.id.in_(concept_ids),
+                        _concept_visible_clause(user_id),
+                    )
+                )
+            ).all()
         }
         mastery_rows = {
             m.concept_id: m
@@ -928,12 +970,18 @@ class StudySessionService:
             prereq_slugs.update(c.prerequisites or [])
         prereq_by_slug: dict[str, Concept] = {}
         if prereq_slugs:
-            prereq_by_slug = {
-                p.slug: p
-                for p in (
-                    await db.scalars(select(Concept).where(Concept.slug.in_(prereq_slugs)))
-                ).all()
-            }
+            prereq_rows = (
+                await db.scalars(
+                    select(Concept)
+                    .where(
+                        Concept.slug.in_(prereq_slugs),
+                        _concept_visible_clause(user_id),
+                    )
+                    .order_by(Concept.owner_user_id.is_not(None).asc())
+                )
+            ).all()
+            for p in prereq_rows:
+                prereq_by_slug.setdefault(p.slug, p)
 
         targets: list[ConceptTargetDict] = []
         for cid in concept_ids:
@@ -1058,7 +1106,12 @@ class StudySessionService:
             concepts_by_id = {
                 c.id: c
                 for c in (
-                    await db.scalars(select(Concept).where(Concept.id.in_(target_uuids)))
+                    await db.scalars(
+                        select(Concept).where(
+                            Concept.id.in_(target_uuids),
+                            _concept_visible_clause(user_id),
+                        )
+                    )
                 ).all()
             }
             masteries_by_id = {

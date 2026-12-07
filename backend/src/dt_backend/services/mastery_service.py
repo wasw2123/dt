@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dt_backend.graph.state import CitationRef, GradeLiteral, MasteryStatusLiteral
@@ -147,7 +147,16 @@ async def get_mastery_overview(
     """Build per-domain and per-concept mastery status strictly scoped to `user_id`."""
     current_time = now or datetime.now(UTC)
 
-    concept_stmt = select(Concept).order_by(Concept.domain.asc(), Concept.slug.asc())
+    concept_stmt = (
+        select(Concept)
+        .where(
+            or_(
+                Concept.owner_user_id.is_(None),
+                Concept.owner_user_id == user_id,
+            )
+        )
+        .order_by(Concept.domain.asc(), Concept.slug.asc())
+    )
     if domain:
         concept_stmt = concept_stmt.where(Concept.domain == domain)
     concepts = list((await db.scalars(concept_stmt)).all())
@@ -261,7 +270,15 @@ async def get_concept_history(
 ) -> ConceptHistoryResponse | None:
     """Fetch per-concept commit and grading/drilldown history strictly scoped to `user_id`."""
     current_time = now or datetime.now(UTC)
-    concept = await db.scalar(select(Concept).where(Concept.id == concept_id))
+    concept = await db.scalar(
+        select(Concept).where(
+            Concept.id == concept_id,
+            or_(
+                Concept.owner_user_id.is_(None),
+                Concept.owner_user_id == user_id,
+            ),
+        )
+    )
     if concept is None:
         return None
 

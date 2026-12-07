@@ -8,9 +8,10 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from dt_backend.core.prompt_guard import ANTI_INJECTION_SYSTEM_CLAUSE, build_fenced_user_prompt
 from dt_backend.models import Concept, UserConceptMastery
@@ -189,8 +190,9 @@ def compute_priority_and_queue_decision(
             selected_concepts=actionable[:MAX_CONCEPTS_PER_SESSION],
         )
 
-    # Manual inputs (`dt commit`, `dt code`, `web_input`) always stay pending
-    if source_type in ("cli_commit", "cli_code") and has_note:
+    # Manual inputs (`dt commit`, `dt code`, `web_input`) always stay pending;
+    # any manual input with a learning focus note gets top priority 100.
+    if has_note:
         item_priority = 100
     else:
         item_priority = 85
@@ -286,36 +288,53 @@ class ConceptExtractorService:
         )
         return parsed.concepts
 
+    @staticmethod
+    def _visibility_clause(owner_user_id: uuid.UUID | None) -> ColumnElement[bool]:
+        if owner_user_id is None:
+            return Concept.owner_user_id.is_(None)
+        return or_(
+            Concept.owner_user_id.is_(None),
+            Concept.owner_user_id == owner_user_id,
+        )
+
     async def normalize_candidates(
         self,
         db: AsyncSession,
         llm: LLMClient,
         embedder: EmbeddingClient,
         candidates: Sequence[ExtractedConceptCandidate],
+        *,
+        owner_user_id: uuid.UUID | None = None,
     ) -> list[NormalizedConcept]:
         if not candidates:
             return []
 
         embed_inputs = [f"{c.name}\n{c.summary}" for c in candidates]
         vectors = await embedder.embed_texts(embed_inputs)
+        visible_clause = self._visibility_clause(owner_user_id)
 
         merged_by_id: dict[uuid.UUID, NormalizedConcept] = {}
 
         for cand, cand_vec in zip(candidates, vectors, strict=True):
             canonical_slug = sanitize_slug(cand.suggested_slug)
             matched_concept = await db.scalar(
-                select(Concept).where(Concept.slug == canonical_slug)
+                select(Concept)
+                .where(Concept.slug == canonical_slug, visible_clause)
+                .order_by(Concept.owner_user_id.is_not(None).asc())
             )
             created_new = False
 
             if matched_concept is None:
                 matched_concept = await self._match_by_embedding_and_llm(
-                    db, llm, cand, cand_vec
+                    db, llm, cand, cand_vec, owner_user_id=owner_user_id
                 )
 
             if matched_concept is None:
-                unique_slug = await self._allocate_unique_slug(db, canonical_slug)
+                unique_slug = await self._allocate_unique_slug(
+                    db, canonical_slug, owner_user_id=owner_user_id
+                )
                 new_concept = Concept(
+                    owner_user_id=owner_user_id,
                     slug=unique_slug,
                     domain=normalize_domain(cand.domain),
                     name=cand.name.strip(),
@@ -331,9 +350,14 @@ class ConceptExtractorService:
                     matched_concept = new_concept
                     created_new = True
                 except IntegrityError:
-                    # Concurrent request inserted the same slug; reuse the persisted canonical row
+                    # Concurrent request inserted the same slug; reuse the persisted row
+                    owner_match = (
+                        Concept.owner_user_id.is_(None)
+                        if owner_user_id is None
+                        else Concept.owner_user_id == owner_user_id
+                    )
                     matched_concept = await db.scalar(
-                        select(Concept).where(Concept.slug == unique_slug)
+                        select(Concept).where(Concept.slug == unique_slug, owner_match)
                     )
                     if matched_concept is None:
                         raise
@@ -370,12 +394,15 @@ class ConceptExtractorService:
         llm: LLMClient,
         cand: ExtractedConceptCandidate,
         cand_vec: list[float],
+        *,
+        owner_user_id: uuid.UUID | None = None,
     ) -> Concept | None:
         dist_expr = Concept.embedding.cosine_distance(cand_vec)
+        visible_clause = self._visibility_clause(owner_user_id)
         rows = (
             await db.execute(
                 select(Concept, dist_expr.label("distance"))
-                .where(Concept.embedding.is_not(None))
+                .where(Concept.embedding.is_not(None), visible_clause)
                 .order_by(dist_expr)
                 .limit(3)
             )
@@ -393,7 +420,10 @@ class ConceptExtractorService:
             return None
 
         # Borderline band [0.60, 0.80): ask light LLM to disambiguate among top-3 candidates
-        candidates_by_slug = {c.slug: c for c, _ in rows}
+        # Preserve highest-similarity concept when a global seed and private slug collide
+        candidates_by_slug: dict[str, Concept] = {}
+        for c, _ in rows:
+            candidates_by_slug.setdefault(c.slug, c)
         options_text = "\n".join(
             f"- {c.slug} ({c.domain}): {c.name} — {c.summary} (유사도 {1.0 - float(d):.3f})"
             for c, d in rows
@@ -416,10 +446,22 @@ class ConceptExtractorService:
             return candidates_by_slug[decision.matched_slug]
         return None
 
-    async def _allocate_unique_slug(self, db: AsyncSession, base_slug: str) -> str:
+    async def _allocate_unique_slug(
+        self,
+        db: AsyncSession,
+        base_slug: str,
+        *,
+        owner_user_id: uuid.UUID | None = None,
+    ) -> str:
+        visible_clause = self._visibility_clause(owner_user_id)
         candidate = base_slug
         suffix = 2
-        while await db.scalar(select(Concept.id).where(Concept.slug == candidate)) is not None:
+        while (
+            await db.scalar(
+                select(Concept.id).where(Concept.slug == candidate, visible_clause)
+            )
+            is not None
+        ):
             candidate = f"{base_slug[:92]}-{suffix}"
             suffix += 1
         return candidate

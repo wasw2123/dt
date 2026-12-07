@@ -26,9 +26,10 @@ import { WebIngestModal } from "./WebIngestModal";
 interface DashboardViewProps {
   user: CurrentUser;
   onLoggedOut: () => void;
+  onRefreshUser?: () => void;
 }
 
-export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
+export function DashboardView({ user, onLoggedOut, onRefreshUser }: DashboardViewProps) {
   const [queueTab, setQueueTab] = useState<"active" | "completed" | "skipped">("active");
   const [activeQueue, setActiveQueue] = useState<QueueListResponse | null>(null);
   const [completedQueue, setCompletedQueue] = useState<QueueListResponse | null>(null);
@@ -140,18 +141,40 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
 
   const previewCompletedItem = completedQueue?.items[0] ?? null;
 
+  const handleCloseDrawer = useCallback(() => setSelectedConceptId(null), []);
+  const handleCloseIngest = useCallback(() => setIngestOpen(false), []);
+  const handleCloseTokens = useCallback(() => setTokensOpen(false), []);
+  const handleIngested = useCallback(() => {
+    void loadDashboard();
+    if (user.is_demo) {
+      onRefreshUser?.();
+    }
+  }, [loadDashboard, onRefreshUser, user.is_demo]);
+
   return (
     <div className="min-h-screen bg-slate-50">
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-6 py-3.5">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2.5 px-4 py-3 sm:px-6 sm:py-3.5">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-sm font-bold tracking-tight text-slate-900">
               03-deep_teaching
             </span>
             {user.is_demo ? (
-              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
-                비로그인 데모 (격리 세션 · 만료 {formatShortDate(user.expires_at)})
-              </span>
+              <>
+                <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                  비로그인 데모 (격리 세션 · 만료 {formatShortDate(user.expires_at)})
+                </span>
+                {user.demo_quota && (
+                  <span
+                    title="비로그인 데모 계정의 슬라이딩 윈도우 LLM 호출 잔여 한도"
+                    className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-700"
+                  >
+                    LLM 한도 시간당 {user.demo_quota.hourly_remaining}/
+                    {user.demo_quota.hourly_limit} · 일 {user.demo_quota.daily_remaining}/
+                    {user.demo_quota.daily_limit}
+                  </span>
+                )}
+              </>
             ) : (
               <span className="rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
                 {user.email ?? "소유자 계정"}
@@ -159,13 +182,13 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             {previewCompletedItem && (
               <Link
                 href={`/study/${previewCompletedItem.id}`}
                 className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100"
               >
-                완료 샘플 미리보기
+                {user.is_demo ? "완료 샘플 미리보기" : "최근 완료 학습 보기"}
               </Link>
             )}
             {!user.is_demo && (
@@ -284,28 +307,41 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
                 </div>
               </div>
 
-              {activeQueue && activeQueue.skipped_count > 0 && (
-                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                  <span className="font-semibold text-slate-800">
-                    자동 스킵 집계 ({activeQueue.skipped_count}건):
-                  </span>
-                  {Object.entries(activeQueue.skipped_by_reason).map(([reason, count]) => (
-                    <span
-                      key={reason}
-                      className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px]"
-                    >
-                      {formatSkipReason(reason)} {count}
+              {activeQueue &&
+                activeQueue.skipped_count > 0 &&
+                (queueTab === "skipped" || displayedQueueItems.length > 0) && (
+                  <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    <span className="font-semibold text-slate-800">
+                      스킵 집계 ({activeQueue.skipped_count}건):
                     </span>
-                  ))}
-                </div>
-              )}
+                    {Object.entries(activeQueue.skipped_by_reason).map(([reason, count]) => (
+                      <span
+                        key={reason}
+                        className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px]"
+                      >
+                        {formatSkipReason(reason)} {count}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
               <div className="mt-4 space-y-3">
                 {displayedQueueItems.length === 0 ? (
-                  <p className="rounded-lg border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500">
-                    해당 상태의 학습 항목이 없습니다. 상단 &ldquo;+ 코드·커밋 직접 추가&rdquo;로 새
-                    항목을 등록할 수 있습니다.
-                  </p>
+                  <div className="rounded-lg border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500">
+                    <p>
+                      해당 상태의 학습 항목이 없습니다. 새 코드나 커밋을 등록해 학습을 시작할 수
+                      있습니다.
+                    </p>
+                    {queueTab === "active" && (
+                      <button
+                        type="button"
+                        onClick={() => setIngestOpen(true)}
+                        className="mt-3 cursor-pointer rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                      >
+                        + 코드·커밋 직접 추가
+                      </button>
+                    )}
+                  </div>
                 ) : (
                   displayedQueueItems.map((item) => (
                     <article
@@ -418,7 +454,7 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
               <div className="border-b border-slate-100 pb-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-base font-bold text-slate-900">
-                    3. 복습 필요 · 재발 경고
+                    2. 복습 필요 · 재발 경고
                   </h2>
                   <div className="flex gap-1.5 text-xs">
                     <span className="rounded bg-rose-50 px-2 py-0.5 font-mono font-semibold text-rose-700">
@@ -486,7 +522,7 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
               <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-100 pb-4">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    2. 영역 · 개념별 이해도 현황 (○ / △ / ×)
+                    3. 영역 · 개념별 이해도 현황 (○ / △ / ×)
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-500">
                     개념 카드를 클릭하면 과거 오답 메모·채점 피드백·연관 커밋 이력을 확인할 수
@@ -520,7 +556,17 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                     {mastery.domains.map((dom) => {
                       const active = domainFilter === dom.domain;
-                      return (
+                      const handleCloseDrawer = useCallback(() => setSelectedConceptId(null), []);
+  const handleCloseIngest = useCallback(() => setIngestOpen(false), []);
+  const handleCloseTokens = useCallback(() => setTokensOpen(false), []);
+  const handleIngested = useCallback(() => {
+    void loadDashboard();
+    if (user.is_demo) {
+      onRefreshUser?.();
+    }
+  }, [loadDashboard, onRefreshUser, user.is_demo]);
+
+  return (
                         <button
                           key={dom.domain}
                           type="button"
@@ -631,18 +677,16 @@ export function DashboardView({ user, onLoggedOut }: DashboardViewProps) {
 
       <ConceptHistoryDrawer
         conceptId={selectedConceptId}
-        onClose={() => setSelectedConceptId(null)}
+        onClose={handleCloseDrawer}
       />
 
       <WebIngestModal
         open={ingestOpen}
-        onClose={() => setIngestOpen(false)}
-        onIngested={() => {
-          void loadDashboard();
-        }}
+        onClose={handleCloseIngest}
+        onIngested={handleIngested}
       />
 
-      <TokenManagerModal open={tokensOpen} onClose={() => setTokensOpen(false)} />
+      <TokenManagerModal open={tokensOpen} onClose={handleCloseTokens} />
     </div>
   );
 }

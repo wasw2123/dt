@@ -44,9 +44,25 @@ class CLIConfig(BaseModel):
         return token
 
 
-def _load_toml_config(config_path: Path) -> dict[str, object]:
-    if not config_path.is_file():
+def resolve_config_path(config_path: Path | None = None) -> tuple[Path, bool]:
+    """Return `(path, is_explicit)` for `--config-path` > `DT_CONFIG_PATH` > default."""
+    if config_path is not None:
+        return config_path.expanduser(), True
+    env_config_path = (os.environ.get("DT_CONFIG_PATH") or "").strip()
+    if env_config_path:
+        return Path(env_config_path).expanduser(), True
+    return DEFAULT_CONFIG_PATH, False
+
+
+def _load_toml_config(config_path: Path, *, required: bool = False) -> dict[str, object]:
+    if config_path.is_dir():
+        raise CLIConfigError(f"CLI 설정 경로가 파일이 아니라 디렉터리입니다: {config_path}")
+    if not config_path.exists():
+        if required:
+            raise CLIConfigError(f"지정한 CLI 설정 파일을 찾을 수 없습니다: {config_path}")
         return {}
+    if not config_path.is_file():
+        raise CLIConfigError(f"유효한 CLI 설정 파일이 아닙니다: {config_path}")
     try:
         raw = config_path.read_bytes()
         parsed = tomllib.loads(raw.decode("utf-8"))
@@ -62,7 +78,8 @@ def load_cli_config(
     config_path: Path | None = None,
 ) -> CLIConfig:
     """Resolve CLI config with priority: CLI flags > env vars > config file > defaults."""
-    file_data = _load_toml_config(config_path or DEFAULT_CONFIG_PATH)
+    resolved_config_path, is_explicit = resolve_config_path(config_path)
+    file_data = _load_toml_config(resolved_config_path, required=is_explicit)
 
     file_url = file_data.get("api_url")
     file_token = file_data.get("api_token")

@@ -196,7 +196,7 @@ async def ingest_web_input(
         # Pasted raw diff or source snippet
         code_req = CodeIngestRequest(
             repo_name="web-paste",
-            target_spec=(payload.file_name or "snippet.py").strip(),
+            target_spec=(payload.file_name or "").strip() or "snippet.py",
             user_note=payload.user_note.strip() if payload.user_note else None,
             diff_or_code_text=(payload.raw_text or "").strip(),
         )

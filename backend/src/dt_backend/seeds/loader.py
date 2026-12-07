@@ -55,9 +55,12 @@ async def load_all_seeds(
     """Upsert concepts, official doc chunks, and initial PKB mastery without duplicating rows."""
     concept_seeds, mastery_seeds, raw_chunks = load_and_validate_seed_files(seeds_dir)
 
-    # 1. Upsert Concepts (only re-embed new or modified rows)
+    # 1. Upsert Global Seed Concepts (only re-embed new or modified rows)
     existing_concepts = {
-        c.slug: c for c in (await db.scalars(select(Concept))).all()
+        c.slug: c
+        for c in (
+            await db.scalars(select(Concept).where(Concept.owner_user_id.is_(None)))
+        ).all()
     }
     concepts_to_embed = [
         item

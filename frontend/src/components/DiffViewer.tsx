@@ -130,9 +130,18 @@ export function DiffViewer({
   const [showContexts, setShowContexts] = useState(false);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (jumpTimerRef.current !== null) {
+        clearTimeout(jumpTimerRef.current);
+      }
+    };
+  }, []);
 
   const diffLines = useMemo(
-    () => (item.sanitized_diff ? item.sanitized_diff.split("\n") : []),
+    () => (item.sanitized_diff && item.sanitized_diff.trim() ? item.sanitized_diff.split("\n") : []),
     [item.sanitized_diff],
   );
   const sections = useMemo(
@@ -173,8 +182,12 @@ export function DiffViewer({
   function jumpToFile(sectionKey: string) {
     setShowContexts(false);
     setCollapsedFiles((prev) => ({ ...prev, [sectionKey]: false }));
-    setTimeout(() => {
+    if (jumpTimerRef.current !== null) {
+      clearTimeout(jumpTimerRef.current);
+    }
+    jumpTimerRef.current = setTimeout(() => {
       sectionRefs.current[sectionKey]?.scrollIntoView({ behavior: "smooth", block: "start" });
+      jumpTimerRef.current = null;
     }, 30);
   }
 
@@ -191,16 +204,23 @@ export function DiffViewer({
     setCollapsedFiles(nextState);
   }
 
+  const fallbackSnippetPath =
+    item.file_contexts[0]?.file_path || item.commit_message || null;
+
   return (
-    <section className="flex h-full flex-col rounded-xl border border-slate-200 bg-white shadow-2xs">
+    <section className="flex max-h-[75vh] min-w-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs lg:max-h-[calc(100vh-110px)]">
       <div className="border-b border-slate-200 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-sm font-bold text-slate-900">변경 코드 · Diff 맥락</h2>
-            <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+            <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
               {item.repo_name ?? item.source_type}
               {item.commit_sha ? ` · ${item.commit_sha.slice(0, 8)}` : ""}
-              {sections.length > 0 ? ` · 파일 ${sections.length}개` : ""}
+              {sections.length > 0
+                ? ` · 파일 ${sections.length}개`
+                : fallbackSnippetPath
+                  ? ` · ${fallbackSnippetPath}`
+                  : ""}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
@@ -346,9 +366,9 @@ export function DiffViewer({
                     </button>
 
                     {!isCollapsed && (
-                      <pre className="whitespace-pre-wrap break-all py-1">
+                      <pre className="overflow-x-auto whitespace-pre py-1">
                         {sec.lines.map((line, idx) => (
-                          <div key={idx} className={`px-2 py-0.5 ${classifyDiffLine(line)}`}>
+                          <div key={idx} className={`min-w-max px-2 py-0.5 ${classifyDiffLine(line)}`}>
                             <span className="mr-3 inline-block w-7 select-none text-right text-slate-500">
                               {idx + 1}
                             </span>
@@ -364,16 +384,26 @@ export function DiffViewer({
           ) : diffLines.length === 0 ? (
             <p className="p-4 text-slate-400">표시할 diff 내용이 없습니다.</p>
           ) : (
-            <pre className="whitespace-pre-wrap break-all">
-              {diffLines.map((line, idx) => (
-                <div key={idx} className={`px-2 py-0.5 ${classifyDiffLine(line)}`}>
-                  <span className="mr-3 inline-block w-7 select-none text-right text-slate-500">
-                    {idx + 1}
+            <div className="overflow-hidden rounded-lg border border-slate-800">
+              {fallbackSnippetPath && (
+                <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-3 py-1.5 text-[11px] text-slate-200">
+                  <span className="truncate font-semibold">{fallbackSnippetPath}</span>
+                  <span className="shrink-0 text-[10px] text-slate-400">
+                    {diffLines.length}줄
                   </span>
-                  <span>{line || " "}</span>
                 </div>
-              ))}
-            </pre>
+              )}
+              <pre className="overflow-x-auto whitespace-pre py-1">
+                {diffLines.map((line, idx) => (
+                  <div key={idx} className={`min-w-max px-2 py-0.5 ${classifyDiffLine(line)}`}>
+                    <span className="mr-3 inline-block w-7 select-none text-right text-slate-500">
+                      {idx + 1}
+                    </span>
+                    <span>{line || " "}</span>
+                  </div>
+                ))}
+              </pre>
+            </div>
           )
         ) : (
           <div className="space-y-4">

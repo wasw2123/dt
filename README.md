@@ -84,7 +84,7 @@ uv run python -m dt_backend.seeds.loader --set-password
 ```
 실행이 완료되면 터미널에 아래와 같이 Personal API Token이 1회 출력됩니다.
 ```text
-[OK] concepts=42, doc_chunks=23, mastery_seeded=...
+[OK] concepts=42, doc_chunks=41, mastery_seeded=...
 [TOKEN] DT_API_TOKEN=dt_live_...
 ```
 > 발급된 `dt_live_...` 토큰은 로컬 `dt` CLI 인증과 웹 대시보드 소유자 로그인에 모두 사용합니다.
@@ -177,7 +177,7 @@ dt init
 # 또는 비대화형 플래그 지정
 dt init --api-url http://localhost:8000 --token dt_live_여기에_발급받은_토큰
 ```
-- **설정 우선순위**: CLI 옵션(`--api-url`, `--token`) > 환경 변수(`DT_API_URL`, `DT_API_TOKEN`, `DT_TIMEOUT_SECONDS`) > `~/.config/dt/config.toml` > 기본값(`http://localhost:8000`, `60초`).
+- **설정 우선순위**: CLI 옵션(`--api-url`, `--token`, `--config-path`) > 환경 변수(`DT_API_URL`, `DT_API_TOKEN`, `DT_CONFIG_PATH`, `DT_TIMEOUT_SECONDS`) > `~/.config/dt/config.toml` > 기본값(`http://localhost:8000`, `60초`).
 
 ### 2. 명령어 레퍼런스
 
@@ -240,6 +240,7 @@ dt metrics --session <SESSION_UUID>
 
 #### 터미널 학습 세션 내 입력 명령
 - **일반 텍스트 입력**: 한 줄 답변 제출 (로컬에서 민감정보 1차 마스킹 후 서버 전송 및 루브릭 채점)
+- `/diff`: 현재 학습 중인 항목의 마스킹된 Diff/코드를 터미널에서 다시 확인
 - `/ask <질문>`: **자유 후속 질문** (채점·이해도·심화 단계를 변경하지 않고 공식 문서·코드 맥락 기반 답변만 조회)
 - `/tradeoff`: 현재(또는 직전 통과) 개념의 **실무 트레이드오프 보충 설명**(`tradeoff_extra`) 온디맨드 요청
 - `/multi` (또는 `"""`로 시작): **여러 줄 답변 입력 모드** 진입 (`"""`, `/end`, 또는 빈 줄 2회로 제출)
@@ -343,10 +344,10 @@ curl -H "Authorization: Bearer $DT_API_TOKEN" \
 # 정적 보안·품질 린트 (ruff S + B + ANN401 + ASYNC)
 uv run ruff check --select S,B,ANN401,ASYNC,UP,F,E,W,I packages backend cli tests
 
-# 단위 · 공유 · CLI · 평가 메트릭 테스트 (99건, DB/네트워크 불필요)
+# 단위 · 공유 · CLI · 평가 메트릭 테스트 (103건, DB/네트워크 불필요)
 uv run pytest tests/shared tests/backend/unit tests/cli tests/eval/test_eval_metrics.py -v
 
-# 통합 테스트 (13건, PostgreSQL + Redis + Ollama bge-m3)
+# 통합 테스트 (14건, PostgreSQL + Redis + Ollama bge-m3)
 uv run pytest -m integration -v
 
 # 라이브 정량 평가 25건 (docs/EVAL_REPORT.md 재생성)
